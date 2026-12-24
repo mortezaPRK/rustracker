@@ -1,14 +1,18 @@
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use jiff::Timestamp;
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
 use crate::event::{Entity, Event, Payload, apply, fold};
 use crate::search;
+
+const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS events (
@@ -48,13 +52,29 @@ pub fn open(path: &Path) -> Result<Connection> {
         std::fs::create_dir_all(dir).with_context(at)?;
     }
     let mut conn = Connection::open(path).with_context(at)?;
-    conn.busy_timeout(Duration::from_secs(10))?;
-    conn.pragma_update(None, "journal_mode", "WAL")
-        .with_context(at)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    enable_wal(&conn).with_context(at)?;
     conn.set_transaction_behavior(TransactionBehavior::Immediate);
     conn.execute_batch(SCHEMA).with_context(at)?;
     conn.execute_batch(search::SCHEMA).with_context(at)?;
     Ok(conn)
+}
+
+/// SQLite skips the busy timeout when switching to WAL, so processes that open a new
+/// database at the same time have to retry.
+fn enable_wal(conn: &Connection) -> rusqlite::Result<()> {
+    let start = Instant::now();
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Err(e)
+                if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+                    && start.elapsed() < BUSY_TIMEOUT =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Append an event and project it into the read tables. Returns its seq.

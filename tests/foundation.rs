@@ -192,6 +192,19 @@ fn snapshot_replays_to_the_same_state() {
 }
 
 #[test]
+fn a_new_database_can_be_opened_concurrently() {
+    let env = Env::new();
+    for i in 0..20 {
+        let path = env.dir.path().join(format!("{i}.db"));
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| db::open(&path).unwrap());
+            }
+        });
+    }
+}
+
+#[test]
 fn concurrent_writers_get_unique_ids() {
     let env = Env::new();
     let path = env.db();
