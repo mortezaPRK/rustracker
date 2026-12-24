@@ -1,0 +1,147 @@
+# rustracker (`rt`) specification
+
+A serverless, CLI-only tracker and docs store for a solo developer and their AI agents.
+One SQLite file, config-driven schema, append-only history.
+
+Keep it simple: implement what is written here, nothing speculative.
+
+## Principles
+- No server, no TUI, no GUI. No "project" concept: one database is one tracker.
+- Nothing is hardcoded about types, relations, states or views. All come from config.
+- The `events` table is the source of truth. Events are never updated; only compaction removes them.
+- Every command supports `--json`, `--config <path>`, `--db <path>`, `--actor <name>`, `--yes`.
+
+## Config
+Global: `~/.config/rustracker/config.yaml` (override: `--config` or `RUSTRACKER_CONFIG`).
+Optional local `rustracker.yaml`, the nearest one searching upward from cwd. Its top-level keys replace
+the global ones. A local file that defines `relations`, `workflows`, `types` or `views` must also set
+`db`, so two schemas never fight over one database. Relative `db` paths resolve against the file's
+directory; `~` is expanded. A missing global config is an error that suggests `rt init`,
+which writes the example config below.
+
+```yaml
+db: ~/.local/share/rustracker/tracker.db
+actor: mortz
+inline_refs: relates_to        # optional; [[ID]] in a body creates this link
+
+embeddings:                    # optional; not part of the schema hash
+  provider: openai-compat      # or: command
+  endpoint: http://localhost:11434/v1/embeddings
+  model: nomic-embed-text
+  api_key_env: OPENAI_API_KEY  # optional
+  # command: ["my-embedder"]   # provider: command -> text on stdin, JSON float array on stdout
+
+relations:
+  blocks:
+    from: [ticket]
+    to: [ticket]
+  relates_to:
+    from: [ticket, rfc, prd, adr, retro, inbox]
+    to: [ticket, rfc, prd, adr, retro, inbox]
+    symmetric: true
+
+workflows:
+  ticket_flow:
+    initial: ready/needs_decision
+    states:
+      ready: { substates: [can_be_worked_on, needs_decision, blocked] }
+      in_progress: {}
+      done: {}
+    transitions:
+      - { from: ready/*, to: ready/* }
+      - from: ready/can_be_worked_on
+        to: in_progress
+        guards:
+          - { incoming_rel: blocks, must_be_in: [done] }
+      - { from: in_progress, to: [done, ready/blocked, ready/needs_decision] }
+      - { from: done, to: ready/can_be_worked_on }
+  doc_review:
+    initial: draft
+    states: { draft: {}, accepted: {}, deprecated: {} }
+    transitions:
+      - { from: draft, to: [accepted, deprecated] }
+      - { from: accepted, to: deprecated }
+
+types:
+  ticket:
+    kind: tracker            # tracker | doc
+    prefix: T                # IDs: T-1, T-2 ... default: uppercased type name
+    workflow: ticket_flow    # optional
+    embed: false
+    fields:
+      priority: { type: enum, values: [low, med, high], default: med }
+      tags: { type: list<string>, default: [] }
+  inbox:
+    kind: tracker
+    prefix: INB
+    fields:
+      archived: { type: bool, default: false }
+  rfc:   { kind: doc, prefix: RFC, workflow: doc_review, embed: true, fields: { area: { type: string } } }
+  prd:   { kind: doc, prefix: PRD, workflow: doc_review, embed: true, fields: { target_release: { type: string } } }
+  adr:   { kind: doc, prefix: ADR, workflow: doc_review, embed: true, fields: { decided_at: { type: date } } }
+  retro: { kind: doc, prefix: RET, embed: true, fields: { period: { type: string, required: true } } }
+
+views:
+  workable: { type: ticket, state: ready/can_be_worked_on, can_transition_to: in_progress }
+  open_inbox: { type: inbox, where: { archived: false } }
+```
+
+Field types: `string`, `int`, `float`, `bool`, `date` (YYYY-MM-DD), `enum` (with `values`), `list<T>`,
+`ref` (an existing entity ID). Options: `required`, `default`.
+The config is validated on load (unknown type/state/workflow names, duplicate prefixes, unknown keys).
+
+## Config change detection
+On every command that opens the database, hash the canonical form of `relations`, `workflows`, `types`,
+`views` and compare with the latest `config_updated` event. A fresh database is initialised silently.
+If different: print what was added/removed/changed, warn about existing entities that are now
+incompatible (removed type, state or field), then ask `Apply to database? [y/N]`.
+`--yes` applies without asking. With `--json` or non-TTY stdin and no `--yes`, exit non-zero with a
+clear message; never hang. Declining aborts the command.
+
+## Events
+`events(seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE /* ULID */, entity_id TEXT NULL,
+kind TEXT, actor TEXT, ts TEXT /* RFC 3339 */, payload TEXT /* JSON */)`
+
+Kinds: `config_updated`, `entity_created`, `fields_patched`, `title_updated`, `body_updated`,
+`state_transitioned`, `link_added`, `link_removed`, `comment_added`, `embed_set`, `snapshot`.
+
+Each event is appended and projected into read tables in one transaction (`BEGIN IMMEDIATE`, WAL,
+busy_timeout), so several agents can share the file and IDs never collide. Projections must be fully
+rebuildable from events. There is no delete: use a field or a state.
+
+## Commands
+- `rt init` - write the example global config if absent.
+- `rt new <type> --title T [--field k=v]... [--body S | --body-file P]` (`-` reads stdin)
+- `rt get <id> [--context N]` - entity with fields, body, links, comments; N hops of linked entities.
+- `rt list [--type X] [--kind tracker|doc] [--state S] [--where k=v]... [--view V]`
+  `--state ready` matches all `ready/*`.
+- `rt edit <id> [--title T] [--field k=v]... [--body S | --body-file P]`
+- `rt move <id> <state>` - checks transition and guards; errors say exactly which guard failed.
+- `rt link <src> <rel> <dst>`, `rt unlink <src> <rel> <dst>`, `rt refs <id>` - relation from/to types enforced;
+  symmetric relations are visible from both ends.
+- `rt comment <id> <text>`
+- `rt search <query> [--mode fts|vec|hybrid] [--type X] [--limit N]`
+- `rt embed sync | enable <id> | disable <id>`
+- `rt log [id]`, `rt diff <id> <seq1> <seq2>`
+- `rt compact [--before <seq|date>] [--vacuum]`, `rt rebuild`
+
+Views: `can_transition_to` keeps only entities whose transition and guards would succeed now.
+Entities of a type without a workflow have no state.
+
+## Search
+FTS5 over title, body, fields. Vectors are opt-in per type (`embed: true`) or per entity (`embed_set`).
+Store vectors as BLOBs in SQLite and do brute-force cosine similarity in Rust (no extension needed at this
+scale). Chunk bodies; key by content hash + model so `embed sync` is incremental. `embed sync` is the only
+write-side step that calls the provider; normal writes never touch the network. Hybrid = reciprocal rank
+fusion, falling back to FTS when no vectors or provider exist. Vectors are derived data, not events.
+
+## Compaction
+`rt compact` folds each entity's events up to the cutoff (default: all) into one `snapshot` event holding
+title, type, fields, body, state, outgoing links, comments, embed flag and created_at. Older
+`config_updated` events collapse to the latest one. State after compact + rebuild must equal state before.
+ID counters must survive.
+
+## Engineering
+Rust stable, edition 2024. `rusqlite` (bundled), `clap` derive, `serde`. Errors are clear and actionable.
+CI: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` on Linux and macOS.
+Tests are mostly CLI integration tests against temp dirs; no network in tests.
