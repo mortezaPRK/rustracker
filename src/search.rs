@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::cli::{IdArgs, SearchArgs, SearchMode};
 use crate::config::{Config, Embeddings};
 use crate::event::{Entity, Payload};
-use crate::{Ctx, db, emit};
+use crate::{Ctx, db, emit, schema};
 
 /// Search tables, created on every open (use `IF NOT EXISTS`).
 /// `vectors` is keyed by content rather than entity, so it survives `rt rebuild` and only
@@ -85,14 +85,17 @@ pub fn search(ctx: &mut Ctx, args: SearchArgs) -> Result<()> {
     if let Some(name) = type_name {
         ctx.config.entity_type(name)?;
     }
-    let vectors = || vector_search(&ctx.conn, &ctx.config, &args.query, type_name);
+    let tx = ctx
+        .conn
+        .transaction_with_behavior(TransactionBehavior::Deferred)?;
+    let vectors = || vector_search(&tx, &ctx.config, &args.query, type_name);
     let rankings = match args.mode {
-        SearchMode::Fts => vec![full_text_search(&ctx.conn, &args.query, type_name)?],
+        SearchMode::Fts => vec![full_text_search(&tx, &args.query, type_name)?],
         SearchMode::Vec => vec![
             vectors()?.context("no vectors to search: set `embeddings` and run `rt embed sync`")?,
         ],
         SearchMode::Hybrid => {
-            let mut rankings = vec![full_text_search(&ctx.conn, &args.query, type_name)?];
+            let mut rankings = vec![full_text_search(&tx, &args.query, type_name)?];
             match vectors() {
                 Ok(ranking) => rankings.extend(ranking),
                 Err(e) => eprintln!("warning: full-text results only: {e:#}"),
@@ -103,7 +106,7 @@ pub fn search(ctx: &mut Ctx, args: SearchArgs) -> Result<()> {
 
     let mut hits = Vec::new();
     for id in fuse(rankings).into_iter().take(args.limit) {
-        let e = db::load(&ctx.conn, &id)?;
+        let e = db::load(&tx, &id)?;
         hits.push(Hit {
             id,
             type_name: e.type_name,
@@ -111,6 +114,7 @@ pub fn search(ctx: &mut Ctx, args: SearchArgs) -> Result<()> {
             state: e.state,
         });
     }
+    tx.commit()?;
     emit(ctx.json, &hits, || {
         if hits.is_empty() {
             return "no results".to_string();
@@ -143,7 +147,7 @@ fn full_text_search(
     }
     let mut stmt = conn.prepare(
         "SELECT fts.id FROM fts JOIN entities e ON e.id = fts.id
-         WHERE fts MATCH ?1 AND (?2 IS NULL OR e.type = ?2) ORDER BY rank",
+         WHERE fts MATCH ?1 AND (?2 IS NULL OR e.type = ?2) ORDER BY rank, e.id",
     )?;
     let ids = stmt.query_map(params![terms.join(" "), type_name], |row| row.get(0))?;
     Ok(ids.collect::<rusqlite::Result<_>>()?)
@@ -228,7 +232,7 @@ pub fn embed_sync(ctx: &mut Ctx) -> Result<()> {
         .context("no `embeddings` in the config")?;
     let model = model_key(provider);
 
-    let tx = ctx.conn.transaction()?;
+    let tx = schema::write(&mut ctx.conn, &ctx.schema_hash)?;
     // Chunks that should have a vector; those that already do are removed below.
     let mut missing = BTreeMap::new();
     {

@@ -20,6 +20,7 @@ use config::Config;
 pub struct Ctx {
     pub config: Config,
     pub conn: Connection,
+    pub schema_hash: String,
     pub actor: String,
     pub json: bool,
 }
@@ -54,11 +55,12 @@ pub fn run(cli: Cli) -> Result<()> {
         .or_else(|| std::env::var("USER").ok())
         .context("no actor: set `actor` in the config or pass --actor")?;
     let mut conn = db::open(&path)?;
-    schema::sync(&mut conn, &config, &actor, cli.yes, json)?;
+    let schema_hash = schema::sync(&mut conn, &config, &actor, cli.yes, json)?;
 
     let ctx = &mut Ctx {
         config,
         conn,
+        schema_hash,
         actor,
         json,
     };

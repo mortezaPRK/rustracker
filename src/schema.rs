@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal, Write};
 
-use anyhow::{Result, bail};
-use rusqlite::{Connection, OptionalExtension};
+use anyhow::{Result, bail, ensure};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -19,7 +19,7 @@ pub fn sync(
     actor: &str,
     yes: bool,
     json: bool,
-) -> Result<()> {
+) -> Result<String> {
     let schema = json!({
         "relations": config.relations,
         "workflows": config.workflows,
@@ -31,12 +31,13 @@ pub fn sync(
         .map(|b| format!("{b:02x}"))
         .collect();
 
-    if let Some((old_hash, old_schema)) = applied(conn)? {
-        if old_hash == hash {
-            return Ok(());
+    let previous = applied(conn)?;
+    if let Some((old_hash, old_schema)) = &previous {
+        if *old_hash == hash {
+            return Ok(hash);
         }
         let mut lines = Vec::new();
-        diff("", &old_schema, &schema, &mut lines);
+        diff("", old_schema, &schema, &mut lines);
         lines.extend(incompatible(config, &db::all(conn)?));
         let summary = format!(
             "config differs from the one applied to this database:\n{}",
@@ -51,10 +52,40 @@ pub fn sync(
         }
     }
 
+    // Prompt without holding the write lock, then verify the answer still applies.
     let tx = conn.transaction()?;
-    db::append(&tx, actor, None, Payload::ConfigUpdated { hash, schema })?;
+    let current = applied(&tx)?;
+    if current
+        .as_ref()
+        .is_some_and(|(current, _)| *current == hash)
+    {
+        return Ok(hash);
+    }
+    ensure!(
+        current == previous,
+        "config changed concurrently; rerun the command"
+    );
+    db::append(
+        &tx,
+        actor,
+        None,
+        Payload::ConfigUpdated {
+            hash: hash.clone(),
+            schema,
+        },
+    )?;
     tx.commit()?;
-    Ok(())
+    Ok(hash)
+}
+
+/// A write that uses the config must still be using the schema applied at startup.
+pub fn write<'a>(conn: &'a mut Connection, hash: &str) -> Result<Transaction<'a>> {
+    let tx = conn.transaction()?;
+    ensure!(
+        applied(&tx)?.is_some_and(|(current, _)| current == hash),
+        "config changed concurrently; rerun the command"
+    );
+    Ok(tx)
 }
 
 fn applied(conn: &Connection) -> Result<Option<(String, Value)>> {
@@ -101,7 +132,7 @@ fn diff(path: &str, old: &Value, new: &Value, out: &mut Vec<String>) {
     }
 }
 
-/// Warnings about entities using a type, state or field the config no longer has.
+/// Warnings about existing entities that no longer fit the config.
 fn incompatible(config: &Config, entities: &[Entity]) -> Vec<String> {
     let mut problems: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for e in entities {
@@ -118,8 +149,20 @@ fn incompatible(config: &Config, entities: &[Entity]) -> Vec<String> {
         {
             add(format!("state `{state}` of `{name}` no longer exists"));
         }
-        for field in e.fields.keys().filter(|f| !ty.fields.contains_key(*f)) {
-            add(format!("field `{field}` of `{name}` no longer exists"));
+        for (field, value) in &e.fields {
+            match ty.fields.get(field) {
+                None => add(format!("field `{field}` of `{name}` no longer exists")),
+                Some(definition) if definition.check(value).is_err() => {
+                    add(format!("field `{field}` of `{name}` has an invalid value"));
+                }
+                Some(_) => {}
+            }
+        }
+        for (field, definition) in &ty.fields {
+            if definition.required && definition.default.is_none() && !e.fields.contains_key(field)
+            {
+                add(format!("required field `{field}` of `{name}` is missing"));
+            }
         }
     }
     problems

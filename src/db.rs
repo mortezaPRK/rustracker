@@ -156,7 +156,8 @@ pub fn next_id(tx: &Transaction, prefix: &str) -> Result<String> {
     let start = format!("{prefix}-");
     let n: i64 = tx.query_row(
         "SELECT COALESCE(MAX(CAST(substr(id, length(?1) + 1) AS INTEGER)), 0) + 1
-         FROM entities WHERE substr(id, 1, length(?1)) = ?1",
+         FROM entities WHERE substr(id, 1, length(?1)) = ?1
+         AND instr(substr(id, length(?1) + 1), '-') = 0",
         [&start],
         |row| row.get(0),
     )?;

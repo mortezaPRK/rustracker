@@ -2,8 +2,9 @@ mod common;
 
 use common::Env;
 use rustracker::{
-    db,
+    config, db,
     event::{Link, Payload},
+    schema,
 };
 use serde_json::{Map, Value, json};
 
@@ -192,15 +193,23 @@ fn snapshot_replays_to_the_same_state() {
 }
 
 #[test]
-fn a_new_database_can_be_opened_concurrently() {
+fn a_new_database_can_be_initialized_concurrently() {
     let env = Env::new();
+    let config = config::load(Some(&env.config())).unwrap();
     for i in 0..20 {
         let path = env.dir.path().join(format!("{i}.db"));
         std::thread::scope(|s| {
             for _ in 0..8 {
-                s.spawn(|| db::open(&path).unwrap());
+                s.spawn(|| {
+                    let mut conn = db::open(&path).unwrap();
+                    schema::sync(&mut conn, &config, "tester", false, false).unwrap();
+                });
             }
         });
+        assert_eq!(
+            db::events(&db::open(&path).unwrap(), None).unwrap().len(),
+            1
+        );
     }
 }
 
@@ -252,6 +261,53 @@ fn config_change_needs_confirmation() {
 
     env.ok(&["rebuild", "--yes"]);
     env.ok(&["rebuild"]);
+}
+
+#[test]
+fn writes_cannot_use_a_schema_replaced_by_another_command() {
+    let env = Env::new();
+    let config = config::load(Some(&env.config())).unwrap();
+    let mut conn = db::open(&env.db()).unwrap();
+    let hash = schema::sync(&mut conn, &config, "tester", false, false).unwrap();
+
+    env.edit_config("prefix: INB", "prefix: IN");
+    env.ok(&["list", "--yes"]);
+
+    let err = schema::write(&mut conn, &hash).unwrap_err();
+    assert!(
+        err.to_string().contains("config changed concurrently"),
+        "{err}"
+    );
+}
+
+#[test]
+fn schema_changes_report_incompatible_field_values() {
+    let env = Env::new();
+    env.ok(&[
+        "new",
+        "ticket",
+        "--title",
+        "original",
+        "--field",
+        "priority=high",
+    ]);
+    env.edit_config("low, med, high", "low, med, urgent");
+    env.edit_config(
+        "tags: { type: list<string>, default: [] }",
+        "tags: { type: list<string>, default: [] }\n      owner: { type: string, required: true }",
+    );
+
+    let (success, stdout, stderr) = env.run(&["list", "--json"], "");
+    assert!(!success);
+    assert!(stdout.is_empty());
+    let error = serde_json::from_str::<Value>(&stderr).unwrap();
+    let error = error["error"].as_str().unwrap();
+    assert!(error.contains("field `priority` of `ticket` has an invalid value, used by T-1"));
+    assert!(error.contains("required field `owner` of `ticket` is missing, used by T-1"));
+    assert!(error.contains("--yes"));
+
+    env.ok(&["list", "--yes"]);
+    assert_eq!(env.json(&["get", "T-1"])["fields"]["priority"], "high");
 }
 
 #[test]

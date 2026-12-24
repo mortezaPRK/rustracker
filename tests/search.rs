@@ -107,6 +107,59 @@ fn index_follows_changes_and_rebuild() {
 }
 
 #[test]
+fn compaction_and_rebuild_preserve_search_results() {
+    let env = Env::new();
+    fake_provider(&env, "[sh, fake.sh]");
+    for _ in 0..2 {
+        env.ok(&[
+            "new",
+            "adr",
+            "--title",
+            "Pets",
+            "--body",
+            "A cat lives here",
+        ]);
+    }
+    env.ok(&["comment", "ADR-1", "An edit reindexes this record"]);
+    env.ok(&["embed", "sync"]);
+
+    let fts = || ids(&env, &["cat", "--mode", "fts"]);
+    let vectors = || ids(&env, &["feline", "--mode", "vec"]);
+    let expected = ["ADR-1", "ADR-2"];
+    assert_eq!(fts(), expected);
+    assert_eq!(vectors(), expected);
+
+    env.ok(&["compact", "--vacuum"]);
+    env.ok(&["rebuild"]);
+    assert_eq!(fts(), expected);
+    assert_eq!(vectors(), expected);
+    assert_eq!(env.json(&["embed", "sync"])["embedded"], 0);
+}
+
+#[test]
+fn vector_search_returns_the_entity_version_it_ranked() {
+    let env = seed();
+    let rt = json!(env!("CARGO_BIN_EXE_rt"));
+    fake_provider(&env, &format!("[sh, fake.sh, {rt}]"));
+    env.ok(&["embed", "sync"]);
+
+    // Let a second command edit the matched entity while the first is ranking it.
+    std::fs::write(
+        env.dir.path().join("fake.sh"),
+        r#"
+cat >/dev/null
+"$1" edit ADR-1 --title Changed >/dev/null || exit 1
+echo '[1, 0, 0.1]'
+"#,
+    )
+    .unwrap();
+    let hits = env.json(&["search", "feline", "--mode", "vec"]);
+    assert_eq!(hits[0]["id"], "ADR-1");
+    assert_eq!(hits[0]["title"], "Pets");
+    assert_eq!(env.json(&["get", "ADR-1"])["title"], "Changed");
+}
+
+#[test]
 fn sync_is_incremental_and_follows_opt_in() {
     let env = seed();
     fake_provider(&env, "[sh, fake.sh]");
