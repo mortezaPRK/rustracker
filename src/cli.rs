@@ -151,6 +151,9 @@ pub struct ListArgs {
 #[derive(Args)]
 pub struct EditArgs {
     pub id: String,
+    /// The version you read; fails if the entity has changed since
+    #[arg(long, value_name = "N")]
+    pub version: i64,
     #[arg(long, allow_hyphen_values = true)]
     pub title: Option<String>,
     /// Set a field (repeatable)
@@ -164,6 +167,9 @@ pub struct EditArgs {
 pub struct MoveArgs {
     pub id: String,
     pub state: String,
+    /// The version you read; fails if the entity has changed since
+    #[arg(long, value_name = "N")]
+    pub version: i64,
 }
 
 #[derive(Args)]
@@ -245,6 +251,15 @@ mod tests {
             panic!()
         };
         assert_eq!(args.text, "- item");
-        Cli::parse_from(["rt", "edit", "T-1", "--body", "- item", "--json"]);
+        Cli::parse_from([
+            "rt",
+            "edit",
+            "T-1",
+            "--version",
+            "2",
+            "--body",
+            "- item",
+            "--json",
+        ]);
     }
 }

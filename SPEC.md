@@ -109,14 +109,21 @@ Each event is appended and projected into read tables in one transaction (`BEGIN
 busy_timeout), so several agents can share the file and IDs never collide. Projections must be fully
 rebuildable from events. There is no delete: use a field or a state.
 
+An entity's `version` is the seq of its last event. `get`, `list`, `new`, `edit`, `move` and `comment`
+show it (`v12` in text), and it survives compaction and rebuild. `edit` and `move` require the version the caller read and check
+it in the transaction that writes; if it is stale they change nothing and report both versions, with
+`--json` as `{"error", "expected_version", "current_version"}` on stderr. The other write commands are
+additive or idempotent and need no version, but their events change it. A link's events belong to the
+entity that stores it: the source, or for a symmetric relation the end that was linked first.
+
 ## Commands
 - `rt init` - write the example global config if absent.
 - `rt new <type> --title T [--field k=v]... [--body S | --body-file P]` (`-` reads stdin)
 - `rt get <id> [--context N]` - entity with fields, body, links, comments; N hops of linked entities.
 - `rt list [--type X] [--kind tracker|doc] [--state S] [--where k=v]... [--view V]`
   `--state ready` matches all `ready/*`.
-- `rt edit <id> [--title T] [--field k=v]... [--body S | --body-file P]`
-- `rt move <id> <state>` - checks transition and guards; errors say exactly which guard failed.
+- `rt edit <id> --version N [--title T] [--field k=v]... [--body S | --body-file P]`
+- `rt move <id> <state> --version N` - checks transition and guards; errors say exactly which guard failed.
 - `rt link <src> <rel> <dst>`, `rt unlink <src> <rel> <dst>`, `rt refs <id>` - relation from/to types enforced;
   symmetric relations are visible from both ends.
 - `rt comment <id> <text>`
