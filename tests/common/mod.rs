@@ -68,6 +68,14 @@ impl Env {
         )
     }
 
+    /// Add the entity's current `--version` to the arguments of `edit` or `move`.
+    pub fn current<'a>(&self, args: &[&'a str]) -> Vec<&'a str> {
+        let (_, stdout, _) = self.run(&["get", args[1], "--json"], "");
+        let entity: Value = serde_json::from_str(&stdout).unwrap_or_default();
+        let version = entity["version"].as_i64().unwrap_or(0).to_string();
+        [args, &["--version", version.leak()]].concat()
+    }
+
     /// Expect success; returns stdout.
     pub fn ok(&self, args: &[&str]) -> String {
         let (success, stdout, stderr) = self.run(args, "");

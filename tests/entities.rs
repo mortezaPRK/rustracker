@@ -43,7 +43,7 @@ fn example_workflow() {
         prd["links"],
         json!([{ "rel": "relates_to", "dst": "INB-1" }])
     );
-    env.ok(&["edit", "INB-1", "--field", "archived=true"]);
+    env.ok(&env.current(&["edit", "INB-1", "--field", "archived=true"]));
     assert_eq!(env.json(&["list", "--view", "open_inbox"]), json!([]));
 
     env.ok(&[
@@ -55,8 +55,8 @@ fn example_workflow() {
         "area=export",
     ]);
     env.ok(&["link", "RFC-1", "relates_to", "PRD-1"]);
-    env.ok(&["move", "RFC-1", "accepted"]);
-    let err = env.fail(&["move", "RFC-1", "draft"]);
+    env.ok(&env.current(&["move", "RFC-1", "accepted"]));
+    let err = env.fail(&env.current(&["move", "RFC-1", "draft"]));
     assert!(
         err.contains("no transition from `accepted` (allowed: deprecated)"),
         "{err}"
@@ -88,20 +88,20 @@ fn example_workflow() {
 
     // Only the unblocked ticket is workable.
     assert_eq!(env.json(&["list", "--view", "workable"]), json!([]));
-    env.ok(&["move", "T-1", WORKABLE]);
-    env.ok(&["move", "T-2", WORKABLE]);
+    env.ok(&env.current(&["move", "T-1", WORKABLE]));
+    env.ok(&env.current(&["move", "T-2", WORKABLE]));
     assert_eq!(ids(&env.json(&["list", "--view", "workable"])), ["T-1"]);
-    let err = env.fail(&["move", "T-2", "in_progress"]);
+    let err = env.fail(&env.current(&["move", "T-2", "in_progress"]));
     let guard = "guard `incoming_rel: blocks` failed: T-1 must be in done, \
                  but is in `ready/can_be_worked_on`";
     assert!(err.contains(guard), "{err}");
     assert_eq!(env.json(&["get", "T-2"])["state"], WORKABLE);
 
-    env.ok(&["move", "T-1", "in_progress"]);
+    env.ok(&env.current(&["move", "T-1", "in_progress"]));
     env.ok(&["comment", "T-1", "- half way", "--actor", "agent"]);
-    env.ok(&["move", "T-1", "done"]);
+    env.ok(&env.current(&["move", "T-1", "done"]));
     assert_eq!(ids(&env.json(&["list", "--view", "workable"])), ["T-2"]);
-    env.ok(&["move", "T-2", "in_progress"]);
+    env.ok(&env.current(&["move", "T-2", "in_progress"]));
 
     // The next agent reads the ticket with its context.
     let got = env.json(&["get", "T-2", "--context", "1"]);
@@ -167,7 +167,7 @@ fn field_types_are_checked() {
         ("needs=RFC-1", json!(["RFC-1"])),
     ] {
         let name = given.split('=').next().unwrap();
-        let e = env.json(&["edit", "RFC-1", "--field", given]);
+        let e = env.json(&env.current(&["edit", "RFC-1", "--field", given]));
         assert_eq!(e["fields"][name], stored, "{given}");
         assert_eq!(
             ids(&env.json(&["list", "--where", given])),
@@ -187,7 +187,7 @@ fn field_types_are_checked() {
         "nums=[1",
         "needs=RFC-1,RFC-9",
     ] {
-        let err = env.fail(&["edit", "RFC-1", "--field", given]);
+        let err = env.fail(&env.current(&["edit", "RFC-1", "--field", given]));
         let name = given.split('=').next().unwrap();
         assert!(err.contains(&format!("field `{name}`")), "{err}");
     }
@@ -197,13 +197,16 @@ fn field_types_are_checked() {
 fn edit_records_only_changes() {
     let env = Env::new();
     new(&env, "ticket", "one");
-    assert!(env.fail(&["edit", "T-1"]).contains("nothing to edit"));
     assert!(
-        env.fail(&["edit", "T-9", "--title", "x"])
+        env.fail(&env.current(&["edit", "T-1"]))
+            .contains("nothing to edit")
+    );
+    assert!(
+        env.fail(&env.current(&["edit", "T-9", "--title", "x"]))
             .contains("no entity `T-9`")
     );
 
-    env.ok(&[
+    env.ok(&env.current(&[
         "edit",
         "T-1",
         "--title",
@@ -212,11 +215,11 @@ fn edit_records_only_changes() {
         "priority=med",
         "--body",
         "",
-    ]);
+    ]));
     assert_eq!(event_count(&env, "T-1"), 1);
 
     let (success, out, _) = env.run(
-        &[
+        &env.current(&[
             "edit",
             "T-1",
             "--title",
@@ -225,27 +228,27 @@ fn edit_records_only_changes() {
             "priority=low",
             "--body-file",
             "-",
-        ],
+        ]),
         "from stdin",
     );
     assert!(success);
-    assert_eq!(out, "T-1 [ready/needs_decision] uno\n");
+    assert_eq!(out, "T-1 v5 [ready/needs_decision] uno\n");
     let e = env.json(&["get", "T-1"]);
     assert_eq!(e["body"], "from stdin");
     assert_eq!(e["fields"], json!({ "priority": "low", "tags": [] }));
     assert_eq!(event_count(&env, "T-1"), 4);
 
     // An invalid part leaves everything unchanged.
-    env.fail(&["edit", "T-1", "--title", "x", "--field", "priority=x"]);
-    env.fail(&["edit", "T-1", "--title", "", "--field", "priority=high"]);
+    env.fail(&env.current(&["edit", "T-1", "--title", "x", "--field", "priority=x"]));
+    env.fail(&env.current(&["edit", "T-1", "--title", "", "--field", "priority=high"]));
     assert_eq!(event_count(&env, "T-1"), 4);
 
     // An empty value resets the field.
-    let e = env.json(&["edit", "T-1", "--field", "priority="]);
+    let e = env.json(&env.current(&["edit", "T-1", "--field", "priority="]));
     assert_eq!(e["fields"]["priority"], "med");
     env.ok(&["new", "retro", "--title", "r", "--field", "period=w1"]);
     assert!(
-        env.fail(&["edit", "RET-1", "--field", "period="])
+        env.fail(&env.current(&["edit", "RET-1", "--field", "period="]))
             .contains("is required")
     );
 }
@@ -268,25 +271,25 @@ fn entities_survive_config_changes() {
         ["INB-1"]
     );
     assert_eq!(ids(&env.json(&["list", "--where", "owner="])), ["INB-1"]);
-    env.ok(&[
+    env.ok(&env.current(&[
         "edit",
         "INB-1",
         "--title",
         "new",
         "--field",
         "archived=true",
-    ]);
+    ]));
     assert!(
-        env.fail(&["edit", "INB-1", "--field", "owner="])
+        env.fail(&env.current(&["edit", "INB-1", "--field", "owner="]))
             .contains("is required")
     );
 
     // An entity without a state can only enter the workflow at its start.
     assert_eq!(env.json(&["get", "INB-1"])["state"], Value::Null);
-    let err = env.fail(&["move", "INB-1", "accepted"]);
+    let err = env.fail(&env.current(&["move", "INB-1", "accepted"]));
     assert!(err.contains("can only move to `draft`"), "{err}");
-    env.ok(&["move", "INB-1", "draft"]);
-    env.ok(&["move", "INB-1", "accepted"]);
+    env.ok(&env.current(&["move", "INB-1", "draft"]));
+    env.ok(&env.current(&["move", "INB-1", "accepted"]));
 
     // The same goes for one whose state was removed.
     env.append(
@@ -296,7 +299,7 @@ fn entities_survive_config_changes() {
             to: "gone".into(),
         },
     );
-    env.ok(&["move", "INB-1", "draft"]);
+    env.ok(&env.current(&["move", "INB-1", "draft"]));
 }
 
 #[test]
@@ -305,7 +308,7 @@ fn move_errors() {
     new(&env, "ticket", "one");
     new(&env, "inbox", "idea");
     let bad = |id: &str, state: &str, error: &str| {
-        let err = env.fail(&["move", id, state]);
+        let err = env.fail(&env.current(&["move", id, state]));
         assert!(err.contains(error), "{err}");
     };
     bad(
@@ -392,13 +395,13 @@ fn inline_refs() {
     assert_eq!(err, "warning: [[T-9]] not linked: no entity `T-9`\n");
 
     // Already linked from the other end.
-    let e = env.json(&["edit", "T-1", "--body", "[[RFC-1]]"]);
+    let e = env.json(&env.current(&["edit", "T-1", "--body", "[[RFC-1]]"]));
     assert_eq!(e["links"], json!([]));
 
     env.edit_config("inline_refs: relates_to", "");
-    env.ok(&["edit", "RFC-1", "--body", "none"]);
+    env.ok(&env.current(&["edit", "RFC-1", "--body", "none"]));
     env.ok(&["unlink", "T-1", "relates_to", "RFC-1"]);
-    env.ok(&["edit", "RFC-1", "--body", "[[T-1]]"]);
+    env.ok(&env.current(&["edit", "RFC-1", "--body", "[[T-1]]"]));
     assert_eq!(env.json(&["refs", "T-1"]), json!([]));
 }
 
@@ -415,7 +418,7 @@ fn list_filters() {
         "priority=high",
     ]);
     env.ok(&["new", "rfc", "--title", "doc"]);
-    env.ok(&["move", "T-2", WORKABLE]);
+    env.ok(&env.current(&["move", "T-2", WORKABLE]));
     let list = |args: &[&str], expected: &[&str]| {
         let out = env.json(&[&["list"], args].concat());
         assert_eq!(ids(&out), expected, "{args:?}");
@@ -454,12 +457,12 @@ fn get_shows_everything() {
     }
     env.ok(&["link", "T-1", "blocks", "T-2"]);
     env.ok(&["link", "T-3", "blocks", "T-2"]);
-    env.ok(&["edit", "T-1", "--body", "Some text"]);
+    env.ok(&env.current(&["edit", "T-1", "--body", "Some text"]));
     env.ok(&["comment", "T-1", "noted"]);
 
     let text = env.ok(&["get", "T-1"]);
     for part in [
-        "T-1 [ready",
+        "T-1 v8 [ready",
         "priority: med",
         "Some text",
         "blocks -> T-2",
@@ -505,4 +508,102 @@ fn id_counters_use_the_entire_prefix() {
     env.ok(&["rebuild"]);
     assert_eq!(new(&env, "ticket", "two"), "T-2");
     assert_eq!(new(&env, "inbox", "two"), "T-2026-2");
+}
+
+#[test]
+fn stale_versions_are_rejected() {
+    let env = Env::new();
+    new(&env, "ticket", "one");
+    let writes = [["edit", "T-1", "--title=x"], ["move", "T-1", WORKABLE]];
+    for args in writes {
+        let err = env.fail(&args);
+        assert!(err.contains("--version <N>"), "{err}");
+    }
+
+    let edited = env.json(&["edit", "T-1", "--version", "2", "--title", "mine"]);
+    assert_eq!(edited["version"], 3);
+    for args in writes {
+        let args = [&args[..], &["--version", "2"]].concat();
+        let err = env.fail(&args);
+        let stale = "expected T-1 at version 2, but it is at version 3";
+        assert!(err.contains(stale) && err.contains("rt get T-1"), "{err}");
+
+        let err = env.fail(&[&args[..], &["--json"]].concat());
+        let err: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(err["expected_version"], 2);
+        assert_eq!(err["current_version"], 3);
+    }
+    assert_eq!(event_count(&env, "T-1"), 2);
+
+    let moved = env.json(&["move", "T-1", WORKABLE, "--version", "3"]);
+    assert_eq!(moved["title"], "mine");
+}
+
+#[test]
+fn version_is_the_seq_of_the_last_event() {
+    let env = Env::new();
+    new(&env, "ticket", "one");
+    new(&env, "rfc", "doc");
+    let versions = || {
+        let log = env.json(&["log"]);
+        ["T-1", "RFC-1"].map(|id| {
+            let version = env.json(&["get", id])["version"].as_i64().unwrap();
+            let mut events = log.as_array().unwrap().iter();
+            let last = events.rfind(|e| e["entity_id"] == id).unwrap();
+            assert_eq!(last["seq"], version);
+            version
+        })
+    };
+    assert_eq!(versions(), [2, 3]);
+
+    // A link belongs to the end that stores it, even if it is used from the other one.
+    env.ok(&["link", "T-1", "relates_to", "RFC-1"]);
+    assert_eq!(versions(), [4, 3]);
+    env.ok(&["link", "RFC-1", "relates_to", "T-1"]);
+    assert_eq!(versions(), [4, 3]);
+    env.ok(&["unlink", "RFC-1", "relates_to", "T-1"]);
+    assert_eq!(versions(), [5, 3]);
+
+    env.ok(&["embed", "disable", "RFC-1"]);
+    env.ok(&["embed", "disable", "RFC-1"]);
+    assert_eq!(versions(), [5, 6]);
+    env.ok(&["embed", "enable", "RFC-1"]);
+    assert_eq!(versions(), [5, 7]);
+
+    assert_eq!(env.json(&["comment", "T-1", "hi"])["version"], 8);
+    env.ok(&["edit", "T-1", "--version", "8", "--title", "one"]);
+    assert_eq!(versions(), [8, 7]);
+
+    for args in [
+        &["compact", "--before", "5"][..],
+        &["compact"],
+        &["rebuild"],
+    ] {
+        env.ok(args);
+        assert_eq!(versions(), [8, 7]);
+    }
+    let listed = env.json(&["list"]);
+    assert_eq!([&listed[0]["version"], &listed[1]["version"]], [8, 7]);
+    assert!(env.ok(&["list"]).starts_with("T-1 v8 [ready"));
+    env.ok(&["edit", "T-1", "--version", "8", "--title", "uno"]);
+}
+
+#[test]
+fn one_of_several_concurrent_edits_wins() {
+    let env = Env::new();
+    new(&env, "ticket", "one");
+    let titles: Vec<_> = (0..8).map(|n| format!("writer {n}")).collect();
+    let results: Vec<_> = std::thread::scope(|s| {
+        let edit = |title| env.run(&["edit", "T-1", "--version", "2", "--title", title], "");
+        let threads: Vec<_> = titles.iter().map(|t| s.spawn(move || edit(t))).collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+
+    let winners: Vec<_> = (0..8).filter(|&i| results[i].0).collect();
+    assert_eq!(winners.len(), 1, "{results:?}");
+    for (success, _, err) in &results {
+        assert!(*success || err.contains("stale version"), "{err}");
+    }
+    assert_eq!(env.json(&["get", "T-1"])["title"], titles[winners[0]]);
+    assert_eq!(event_count(&env, "T-1"), 2);
 }
