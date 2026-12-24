@@ -1,40 +1,449 @@
-use anyhow::{Result, bail};
+mod fields;
+mod workflow;
 
-use crate::Ctx;
+use std::collections::BTreeSet;
+
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, Transaction};
+use serde::Serialize;
+use serde_json::{Value, json};
+
 use crate::cli::{CommentArgs, EditArgs, GetArgs, IdArgs, LinkArgs, ListArgs, MoveArgs, NewArgs};
+use crate::config::{Config, View};
+use crate::event::{Entity, Link, Payload};
+use crate::{Ctx, db, emit};
 
-pub fn new(_ctx: &mut Ctx, _args: NewArgs) -> Result<()> {
-    bail!("not implemented")
+pub use fields::to_text;
+
+/// A link as seen from one of its ends.
+#[derive(Serialize)]
+struct Ref {
+    rel: String,
+    /// `out`, `in`, or `both` for symmetric relations.
+    direction: &'static str,
+    id: String,
+    title: String,
+    state: Option<String>,
 }
 
-pub fn get(_ctx: &mut Ctx, _args: GetArgs) -> Result<()> {
-    bail!("not implemented")
+#[derive(Serialize)]
+struct Details {
+    #[serde(flatten)]
+    entity: Entity,
+    refs: Vec<Ref>,
 }
 
-pub fn list(_ctx: &mut Ctx, _args: ListArgs) -> Result<()> {
-    bail!("not implemented")
+pub fn new(ctx: &mut Ctx, args: NewArgs) -> Result<()> {
+    let body = args.body.read()?.unwrap_or_default();
+    check_title(&args.title)?;
+    let ty = ctx.config.entity_type(&args.type_name)?;
+    let workflow = ctx.config.workflow_of(&args.type_name);
+
+    let tx = ctx.conn.transaction()?;
+    let id = db::next_id(&tx, &ctx.config.prefix_of(&args.type_name))?;
+    let created = Payload::EntityCreated {
+        fields: fields::initial(&tx, ty, args.fields)?,
+        type_name: args.type_name,
+        title: args.title,
+        body: body.clone(),
+        state: workflow.map(|w| w.initial.clone()),
+    };
+    db::append(&tx, &ctx.actor, Some(&id), created)?;
+    link_inline_refs(&tx, &ctx.config, &ctx.actor, &id, &body)?;
+    finish(tx, &id, ctx.json)
 }
 
-pub fn edit(_ctx: &mut Ctx, _args: EditArgs) -> Result<()> {
-    bail!("not implemented")
+pub fn edit(ctx: &mut Ctx, args: EditArgs) -> Result<()> {
+    let body = args.body.read()?;
+    ensure!(
+        args.title.is_some() || body.is_some() || !args.fields.is_empty(),
+        "nothing to edit: pass --title, --field, --body or --body-file"
+    );
+
+    let tx = ctx.conn.transaction()?;
+    let id = args.id.as_str();
+    let entity = db::load(&tx, id)?;
+    let append = |payload| db::append(&tx, &ctx.actor, Some(id), payload);
+    if !args.fields.is_empty() {
+        let ty = ctx.config.entity_type(&entity.type_name)?;
+        let fields = fields::changes(&tx, ty, &entity, args.fields)?;
+        if !fields.is_empty() {
+            append(Payload::FieldsPatched { fields })?;
+        }
+    }
+    if let Some(title) = args.title {
+        check_title(&title)?;
+        if title != entity.title {
+            append(Payload::TitleUpdated { title })?;
+        }
+    }
+    if let Some(body) = body {
+        if body != entity.body {
+            append(Payload::BodyUpdated { body: body.clone() })?;
+        }
+        link_inline_refs(&tx, &ctx.config, &ctx.actor, id, &body)?;
+    }
+    finish(tx, id, ctx.json)
 }
 
-pub fn move_state(_ctx: &mut Ctx, _args: MoveArgs) -> Result<()> {
-    bail!("not implemented")
+pub fn move_state(ctx: &mut Ctx, args: MoveArgs) -> Result<()> {
+    let tx = ctx.conn.transaction()?;
+    let entity = db::load(&tx, &args.id)?;
+    if let Some(problem) = workflow::problem(&tx, &ctx.config, &entity, &args.state)? {
+        bail!("cannot move {} to `{}`: {problem}", args.id, args.state);
+    }
+    let moved = Payload::StateTransitioned {
+        from: entity.state,
+        to: args.state,
+    };
+    db::append(&tx, &ctx.actor, Some(&args.id), moved)?;
+    finish(tx, &args.id, ctx.json)
 }
 
-pub fn link(_ctx: &mut Ctx, _args: LinkArgs) -> Result<()> {
-    bail!("not implemented")
+pub fn comment(ctx: &mut Ctx, args: CommentArgs) -> Result<()> {
+    ensure!(!args.text.trim().is_empty(), "the comment is empty");
+    let tx = ctx.conn.transaction()?;
+    let added = Payload::CommentAdded { text: args.text };
+    db::append(&tx, &ctx.actor, Some(&args.id), added)?;
+    finish(tx, &args.id, ctx.json)
 }
 
-pub fn unlink(_ctx: &mut Ctx, _args: LinkArgs) -> Result<()> {
-    bail!("not implemented")
+pub fn link(ctx: &mut Ctx, args: LinkArgs) -> Result<()> {
+    let tx = ctx.conn.transaction()?;
+    let (src, dst) = check_link(&tx, &ctx.config, &args.src, &args.rel, &args.dst)?;
+    add_link(&tx, &ctx.config, &ctx.actor, &src, &args.rel, &dst)?;
+    tx.commit()?;
+    emit_link(ctx.json, "linked", &args)
 }
 
-pub fn refs(_ctx: &mut Ctx, _args: IdArgs) -> Result<()> {
-    bail!("not implemented")
+pub fn unlink(ctx: &mut Ctx, args: LinkArgs) -> Result<()> {
+    let tx = ctx.conn.transaction()?;
+    let (src, dst) = (db::load(&tx, &args.src)?, db::load(&tx, &args.dst)?);
+    let links = existing_links(&ctx.config, &src, &args.rel, &dst);
+    ensure!(
+        !links.is_empty(),
+        "no link `{} {} {}`",
+        args.src,
+        args.rel,
+        args.dst
+    );
+    for (owner, link) in links {
+        db::append(&tx, &ctx.actor, Some(owner), Payload::LinkRemoved(link))?;
+    }
+    tx.commit()?;
+    emit_link(ctx.json, "unlinked", &args)
 }
 
-pub fn comment(_ctx: &mut Ctx, _args: CommentArgs) -> Result<()> {
-    bail!("not implemented")
+pub fn refs(ctx: &mut Ctx, args: IdArgs) -> Result<()> {
+    let entity = db::load(&ctx.conn, &args.id)?;
+    let refs = refs_of(&ctx.conn, &ctx.config, &entity)?;
+    emit(ctx.json, &refs, || lines(&refs, ref_line))
+}
+
+pub fn get(ctx: &mut Ctx, args: GetArgs) -> Result<()> {
+    let details = |id: &str| -> Result<Details> {
+        let entity = db::load(&ctx.conn, id)?;
+        let refs = refs_of(&ctx.conn, &ctx.config, &entity)?;
+        Ok(Details { entity, refs })
+    };
+    let mut found = vec![details(&args.id)?];
+    let mut hop_start = 0;
+    for _ in 0..args.context {
+        let hop_end = found.len();
+        for i in hop_start..hop_end {
+            let ids: Vec<_> = found[i].refs.iter().map(|r| r.id.clone()).collect();
+            for id in ids {
+                if !found.iter().any(|d| d.entity.id == id) {
+                    found.push(details(&id)?);
+                }
+            }
+        }
+        if found.len() == hop_end {
+            break;
+        }
+        hop_start = hop_end;
+    }
+
+    let mut value = json!(found[0]);
+    if args.context > 0 {
+        value["context"] = json!(found[1..]);
+    }
+    emit(ctx.json, &value, || {
+        let texts: Vec<_> = found.iter().map(details_text).collect();
+        texts.join("\n---\n\n")
+    })
+}
+
+pub fn list(ctx: &mut Ctx, args: ListArgs) -> Result<()> {
+    let config = &ctx.config;
+    let flags = View {
+        type_name: args.type_name,
+        state: args.state,
+        filters: args
+            .filters
+            .into_iter()
+            .map(|(k, v)| (k, v.into()))
+            .collect(),
+        can_transition_to: None,
+    };
+    config.validate_view(&flags)?;
+    let mut views = vec![&flags];
+    if let Some(name) = &args.view {
+        views.push(config.views.get(name).with_context(|| {
+            let known: Vec<_> = config.views.keys().map(String::as_str).collect();
+            format!("unknown view `{name}` (known: {})", known.join(", "))
+        })?);
+    }
+
+    let mut found = Vec::new();
+    'entities: for entity in db::all(&ctx.conn)? {
+        let kind = config.types.get(&entity.type_name).map(|t| t.kind);
+        if args.kind.is_some() && args.kind != kind {
+            continue;
+        }
+        for view in &views {
+            if !in_view(&ctx.conn, config, &entity, view)? {
+                continue 'entities;
+            }
+        }
+        found.push(entity);
+    }
+
+    // Bodies and comments can be long; `rt get` shows them.
+    let mut value = json!(found);
+    for entity in value.as_array_mut().into_iter().flatten() {
+        if let Value::Object(entity) = entity {
+            entity.remove("body");
+            entity.remove("comments");
+        }
+    }
+    emit(ctx.json, &value, || lines(&found, entity_line))
+}
+
+fn in_view(conn: &Connection, config: &Config, entity: &Entity, view: &View) -> Result<bool> {
+    if view
+        .type_name
+        .as_ref()
+        .is_some_and(|t| *t != entity.type_name)
+    {
+        return Ok(false);
+    }
+    if let Some(pattern) = &view.state
+        && !entity
+            .state
+            .as_ref()
+            .is_some_and(|s| crate::config::state_matches(pattern, s))
+    {
+        return Ok(false);
+    }
+    for (name, wanted) in &view.filters {
+        let field = config
+            .types
+            .get(&entity.type_name)
+            .and_then(|t| t.fields.get(name));
+        // A value that is invalid for this type cannot match; another type accepts it.
+        if !field.is_some_and(|f| f.matches(entity.fields.get(name), wanted).unwrap_or(false)) {
+            return Ok(false);
+        }
+    }
+    match &view.can_transition_to {
+        Some(pattern) => workflow::can_move(conn, config, entity, pattern),
+        None => Ok(true),
+    }
+}
+
+fn check_title(title: &str) -> Result<()> {
+    ensure!(!title.trim().is_empty(), "the title is empty");
+    Ok(())
+}
+
+/// Commit, then print the entity.
+fn finish(tx: Transaction, id: &str, json: bool) -> Result<()> {
+    let entity = db::load(&tx, id)?;
+    tx.commit()?;
+    emit(json, &entity, || entity_line(&entity))
+}
+
+/// Load both ends of a link that the relation allows.
+fn check_link(
+    conn: &Connection,
+    config: &Config,
+    src: &str,
+    rel: &str,
+    dst: &str,
+) -> Result<(Entity, Entity)> {
+    let relation = config.relations.get(rel).with_context(|| {
+        let known: Vec<_> = config.relations.keys().map(String::as_str).collect();
+        format!("unknown relation `{rel}` (known: {})", known.join(", "))
+    })?;
+    let (src, dst) = (db::load(conn, src)?, db::load(conn, dst)?);
+    ensure!(src.id != dst.id, "cannot link {} to itself", src.id);
+    let allowed = |from: &Entity, to: &Entity| {
+        relation.from.contains(&from.type_name) && relation.to.contains(&to.type_name)
+    };
+    ensure!(
+        allowed(&src, &dst) || relation.symmetric && allowed(&dst, &src),
+        "`{rel}` cannot link {} to {} (from: {}; to: {})",
+        src.type_name,
+        dst.type_name,
+        relation.from.join(", "),
+        relation.to.join(", ")
+    );
+    Ok((src, dst))
+}
+
+fn is_symmetric(config: &Config, rel: &str) -> bool {
+    config.relations.get(rel).is_some_and(|r| r.symmetric)
+}
+
+/// The stored link and its owner. A symmetric one may be stored at either end.
+fn existing_links<'a>(
+    config: &Config,
+    src: &'a Entity,
+    rel: &str,
+    dst: &'a Entity,
+) -> Vec<(&'a str, Link)> {
+    let mut ends = vec![(src, dst)];
+    if is_symmetric(config, rel) {
+        ends.push((dst, src));
+    }
+    ends.into_iter()
+        .map(|(a, b)| (a, new_link(rel, b)))
+        .filter(|(a, link)| a.links.contains(link))
+        .map(|(a, link)| (a.id.as_str(), link))
+        .collect()
+}
+
+fn new_link(rel: &str, dst: &Entity) -> Link {
+    Link {
+        rel: rel.to_string(),
+        dst: dst.id.clone(),
+    }
+}
+
+/// Does nothing if the link exists.
+fn add_link(
+    tx: &Transaction,
+    config: &Config,
+    actor: &str,
+    src: &Entity,
+    rel: &str,
+    dst: &Entity,
+) -> Result<()> {
+    if existing_links(config, src, rel, dst).is_empty() {
+        let added = Payload::LinkAdded(new_link(rel, dst));
+        db::append(tx, actor, Some(&src.id), added)?;
+    }
+    Ok(())
+}
+
+/// Link to every `[[ID]]` in the body. One that cannot be linked is only a warning,
+/// because the text may not be meant as a reference.
+fn link_inline_refs(
+    tx: &Transaction,
+    config: &Config,
+    actor: &str,
+    id: &str,
+    body: &str,
+) -> Result<()> {
+    let Some(rel) = &config.inline_refs else {
+        return Ok(());
+    };
+    let targets: BTreeSet<_> = body
+        .split("[[")
+        .skip(1)
+        .filter_map(|rest| Some(rest.split_once("]]")?.0))
+        .filter(|target| !target.is_empty() && !target.contains(char::is_whitespace))
+        .collect();
+    for target in targets {
+        match check_link(tx, config, id, rel, target) {
+            Ok((src, dst)) => add_link(tx, config, actor, &src, rel, &dst)?,
+            Err(err) => eprintln!("warning: [[{target}]] not linked: {err:#}"),
+        }
+    }
+    Ok(())
+}
+
+fn refs_of(conn: &Connection, config: &Config, entity: &Entity) -> Result<Vec<Ref>> {
+    let outgoing = entity
+        .links
+        .iter()
+        .map(|link| (link.rel.clone(), "out", link.dst.clone()));
+    let incoming = db::incoming(conn, &entity.id)?
+        .into_iter()
+        .map(|(rel, src)| (rel, "in", src));
+    let refs: BTreeSet<_> = outgoing
+        .chain(incoming)
+        .map(|(rel, direction, id)| match is_symmetric(config, &rel) {
+            true => (rel, "both", id),
+            false => (rel, direction, id),
+        })
+        .collect();
+    refs.into_iter()
+        .map(|(rel, direction, id)| {
+            let other = db::load(conn, &id)?;
+            Ok(Ref {
+                rel,
+                direction,
+                id,
+                title: other.title,
+                state: other.state,
+            })
+        })
+        .collect()
+}
+
+fn emit_link(json: bool, verb: &str, args: &LinkArgs) -> Result<()> {
+    let LinkArgs { src, rel, dst } = args;
+    let value = json!({ "src": src, "rel": rel, "dst": dst });
+    emit(json, &value, || format!("{verb} {src} {rel} {dst}"))
+}
+
+fn lines<T>(items: &[T], line: impl Fn(&T) -> String) -> String {
+    items.iter().map(line).collect::<Vec<_>>().join("\n")
+}
+
+fn entity_line(e: &Entity) -> String {
+    line(&e.id, e.state.as_deref(), &e.title)
+}
+
+fn ref_line(r: &Ref) -> String {
+    let arrow = match r.direction {
+        "out" => "->",
+        "in" => "<-",
+        _ => "--",
+    };
+    let other = line(&r.id, r.state.as_deref(), &r.title);
+    format!("{} {arrow} {other}", r.rel)
+}
+
+fn line(id: &str, state: Option<&str>, title: &str) -> String {
+    match state {
+        Some(state) => format!("{id} [{state}] {title}"),
+        None => format!("{id} {title}"),
+    }
+}
+
+fn details_text(details: &Details) -> String {
+    let e = &details.entity;
+    let mut out = format!(
+        "{}\ntype: {}\ncreated: {}\n",
+        entity_line(e),
+        e.type_name,
+        e.created_at
+    );
+    for (name, value) in &e.fields {
+        out += &format!("{name}: {}\n", to_text(value));
+    }
+    if !e.body.is_empty() {
+        out += &format!("\n{}\n", e.body.trim_end());
+    }
+    if !details.refs.is_empty() {
+        out += &format!("\nlinks:\n{}\n", lines(&details.refs, ref_line));
+    }
+    if !e.comments.is_empty() {
+        let comments = lines(&e.comments, |c| format!("{} {}: {}", c.ts, c.actor, c.text));
+        out += &format!("\ncomments:\n{comments}\n");
+    }
+    out
 }
