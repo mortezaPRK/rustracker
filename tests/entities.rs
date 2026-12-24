@@ -493,3 +493,16 @@ fn parallel_writers_get_their_own_ids() {
     let expected: Vec<_> = (1..=8).map(|n| format!("T-{n}")).collect();
     assert_eq!(ids(&json!(found)), expected);
 }
+
+#[test]
+fn id_counters_use_the_entire_prefix() {
+    let env = Env::new();
+    env.edit_config("prefix: INB", "prefix: T-2026");
+    assert_eq!(new(&env, "inbox", "one"), "T-2026-1");
+    assert_eq!(new(&env, "ticket", "one"), "T-1");
+    env.ok(&["comment", "T-1", "snapshot me"]);
+    env.ok(&["compact"]);
+    env.ok(&["rebuild"]);
+    assert_eq!(new(&env, "ticket", "two"), "T-2");
+    assert_eq!(new(&env, "inbox", "two"), "T-2026-2");
+}
