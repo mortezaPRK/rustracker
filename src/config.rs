@@ -3,10 +3,12 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::ValueEnum;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
+
+use crate::entities::to_text;
 
 pub const EXAMPLE: &str = include_str!("example-config.yaml");
 const SCHEMA_KEYS: [&str; 4] = ["relations", "workflows", "types", "views"];
@@ -310,7 +312,7 @@ impl Config {
         Ok(())
     }
 
-    fn validate_view(&self, view: &View) -> Result<()> {
+    pub fn validate_view(&self, view: &View) -> Result<()> {
         let types = match &view.type_name {
             Some(name) => {
                 self.entity_type(name)?;
@@ -321,13 +323,17 @@ impl Config {
         for pattern in view.state.iter().chain(&view.can_transition_to) {
             self.check_state(&types, pattern)?;
         }
-        for field in view.filters.keys() {
-            ensure!(
-                types
-                    .iter()
-                    .any(|t| self.types[t].fields.contains_key(field)),
-                "where: unknown field `{field}`"
-            );
+        for (name, value) in &view.filters {
+            let mut checks = types
+                .iter()
+                .filter_map(|t| self.types[t].fields.get(name))
+                .map(|field| field.parse(&to_text(value)))
+                .collect::<Vec<_>>();
+            if !checks.iter().any(Result::is_ok) {
+                let unknown = || anyhow!("unknown field `{name}`");
+                let err = checks.pop().and_then(Result::err).unwrap_or_else(unknown);
+                return Err(err.context(format!("where: {name}")));
+            }
         }
         Ok(())
     }
@@ -361,6 +367,11 @@ fn validate_type(config: &Config, ty: &EntityType) -> Result<()> {
             (*inner == FieldType::Enum) != field.values.is_empty(),
             "fields.{name}: `values` is required for enum fields and only allowed there"
         );
+        if let Some(default) = &field.default {
+            field
+                .check(default)
+                .with_context(|| format!("fields.{name}: default"))?;
+        }
     }
     Ok(())
 }
@@ -516,6 +527,16 @@ mod tests {
             "where: { archived: false }",
             "where: { x: 1 }",
             "unknown field `x`",
+        );
+        rejects(
+            "default: med",
+            "default: x",
+            "default: \"x\" is not a valid enum",
+        );
+        rejects(
+            "where: { archived: false }",
+            "where: { archived: 1 }",
+            "1 is not a valid bool",
         );
         rejects(
             "can_transition_to: in_progress",

@@ -1,0 +1,495 @@
+mod common;
+
+use common::Env;
+use rustracker::{db, event::Payload};
+use serde_json::{Value, json};
+
+fn new(env: &Env, type_name: &str, title: &str) -> String {
+    let e = env.json(&["new", type_name, "--title", title]);
+    e["id"].as_str().unwrap().to_string()
+}
+
+fn ids(value: &Value) -> Vec<&str> {
+    let items = value.as_array().unwrap();
+    items.iter().map(|e| e["id"].as_str().unwrap()).collect()
+}
+
+fn event_count(env: &Env, id: &str) -> usize {
+    let conn = db::open(&env.db()).unwrap();
+    db::events(&conn, Some(id)).unwrap().len()
+}
+
+const WORKABLE: &str = "ready/can_be_worked_on";
+
+/// The workflow of the example config in SPEC.md, from inbox to done.
+#[test]
+fn example_workflow() {
+    let env = Env::new();
+
+    // An idea lands in the inbox and becomes a PRD, an RFC and tickets.
+    assert_eq!(new(&env, "inbox", "Export to CSV"), "INB-1");
+    assert_eq!(ids(&env.json(&["list", "--view", "open_inbox"])), ["INB-1"]);
+    let prd = env.json(&[
+        "new",
+        "prd",
+        "--title",
+        "Export",
+        "--body",
+        "From [[INB-1]]",
+    ]);
+    assert_eq!(prd["id"], "PRD-1");
+    assert_eq!(prd["state"], "draft");
+    assert_eq!(
+        prd["links"],
+        json!([{ "rel": "relates_to", "dst": "INB-1" }])
+    );
+    env.ok(&["edit", "INB-1", "--field", "archived=true"]);
+    assert_eq!(env.json(&["list", "--view", "open_inbox"]), json!([]));
+
+    env.ok(&[
+        "new",
+        "rfc",
+        "--title",
+        "CSV format",
+        "--field",
+        "area=export",
+    ]);
+    env.ok(&["link", "RFC-1", "relates_to", "PRD-1"]);
+    env.ok(&["move", "RFC-1", "accepted"]);
+    let err = env.fail(&["move", "RFC-1", "draft"]);
+    assert!(
+        err.contains("no transition from `accepted` (allowed: deprecated)"),
+        "{err}"
+    );
+
+    let writer = env.json(&[
+        "new",
+        "ticket",
+        "--title",
+        "Writer",
+        "--field",
+        "tags=csv, io",
+    ]);
+    assert_eq!(writer["id"], "T-1");
+    assert_eq!(writer["state"], "ready/needs_decision");
+    assert_eq!(
+        writer["fields"],
+        json!({ "priority": "med", "tags": ["csv", "io"] })
+    );
+    env.ok(&[
+        "new",
+        "ticket",
+        "--title",
+        "Command",
+        "--body",
+        "See [[RFC-1]]",
+    ]);
+    env.ok(&["link", "T-1", "blocks", "T-2"]);
+
+    // Only the unblocked ticket is workable.
+    assert_eq!(env.json(&["list", "--view", "workable"]), json!([]));
+    env.ok(&["move", "T-1", WORKABLE]);
+    env.ok(&["move", "T-2", WORKABLE]);
+    assert_eq!(ids(&env.json(&["list", "--view", "workable"])), ["T-1"]);
+    let err = env.fail(&["move", "T-2", "in_progress"]);
+    let guard = "guard `incoming_rel: blocks` failed: T-1 must be in done, \
+                 but is in `ready/can_be_worked_on`";
+    assert!(err.contains(guard), "{err}");
+    assert_eq!(env.json(&["get", "T-2"])["state"], WORKABLE);
+
+    env.ok(&["move", "T-1", "in_progress"]);
+    env.ok(&["comment", "T-1", "- half way", "--actor", "agent"]);
+    env.ok(&["move", "T-1", "done"]);
+    assert_eq!(ids(&env.json(&["list", "--view", "workable"])), ["T-2"]);
+    env.ok(&["move", "T-2", "in_progress"]);
+
+    // The next agent reads the ticket with its context.
+    let got = env.json(&["get", "T-2", "--context", "1"]);
+    assert_eq!(ids(&got["context"]), ["T-1", "RFC-1"]);
+    assert_eq!(got["context"][0]["comments"][0]["text"], "- half way");
+    assert_eq!(got["context"][0]["comments"][0]["actor"], "agent");
+
+    let err = env.fail(&["new", "retro", "--title", "Week 1"]);
+    assert!(err.contains("field `period` is required"), "{err}");
+    env.ok(&[
+        "new",
+        "retro",
+        "--title",
+        "Week 1",
+        "--field",
+        "period=2026-W01",
+    ]);
+
+    let before = env.json(&["list"]);
+    env.ok(&["rebuild"]);
+    assert_eq!(env.json(&["list"]), before);
+}
+
+#[test]
+fn new_rejects_bad_input() {
+    let env = Env::new();
+    let bad = |args: &[&str], error: &str| {
+        let err = env.fail(&[&["new"], args].concat());
+        assert!(err.contains(error), "{err}");
+    };
+    bad(&["epic", "--title", "x"], "unknown type `epic`");
+    bad(&["ticket", "--title", " "], "title is empty");
+    bad(
+        &["ticket", "--title", "x", "--field", "size=1"],
+        "unknown field `size` (known: priority, tags)",
+    );
+    bad(
+        &["ticket", "--title", "x", "--field", "priority=urgent"],
+        "\"urgent\" is not a valid enum (low, med, high)",
+    );
+    assert_eq!(env.json(&["list"]), json!([]));
+}
+
+#[test]
+fn field_types_are_checked() {
+    let env = Env::new();
+    env.edit_config(
+        "area: { type: string }",
+        "n: { type: int }, f: { type: float, default: 1 }, b: { type: bool }, d: { type: date }, \
+         parent: { type: ref }, nums: { type: list<int> }, needs: { type: list<ref> }",
+    );
+    let created = env.json(&["new", "rfc", "--title", "x"]);
+    assert_eq!(created["fields"], json!({ "f": 1.0 }));
+
+    for (given, stored) in [
+        ("n=-3", json!(-3)),
+        ("f=2", json!(2.0)),
+        ("b=true", json!(true)),
+        ("d=2026-02-28", json!("2026-02-28")),
+        ("parent=RFC-1", json!("RFC-1")),
+        ("nums=1, 2", json!([1, 2])),
+        ("nums=[3]", json!([3])),
+        ("needs=RFC-1", json!(["RFC-1"])),
+    ] {
+        let name = given.split('=').next().unwrap();
+        let e = env.json(&["edit", "RFC-1", "--field", given]);
+        assert_eq!(e["fields"][name], stored, "{given}");
+        assert_eq!(
+            ids(&env.json(&["list", "--where", given])),
+            ["RFC-1"],
+            "{given}"
+        );
+    }
+    for given in [
+        "n=1.5",
+        "n=x",
+        "f=NaN",
+        "b=yes",
+        "d=2026-02-30",
+        "d=20260228",
+        "parent=RFC-9",
+        "nums=1,x",
+        "nums=[1",
+        "needs=RFC-1,RFC-9",
+    ] {
+        let err = env.fail(&["edit", "RFC-1", "--field", given]);
+        let name = given.split('=').next().unwrap();
+        assert!(err.contains(&format!("field `{name}`")), "{err}");
+    }
+}
+
+#[test]
+fn edit_records_only_changes() {
+    let env = Env::new();
+    new(&env, "ticket", "one");
+    assert!(env.fail(&["edit", "T-1"]).contains("nothing to edit"));
+    assert!(
+        env.fail(&["edit", "T-9", "--title", "x"])
+            .contains("no entity `T-9`")
+    );
+
+    env.ok(&[
+        "edit",
+        "T-1",
+        "--title",
+        "one",
+        "--field",
+        "priority=med",
+        "--body",
+        "",
+    ]);
+    assert_eq!(event_count(&env, "T-1"), 1);
+
+    let (success, out, _) = env.run(
+        &[
+            "edit",
+            "T-1",
+            "--title",
+            "uno",
+            "--field",
+            "priority=low",
+            "--body-file",
+            "-",
+        ],
+        "from stdin",
+    );
+    assert!(success);
+    assert_eq!(out, "T-1 [ready/needs_decision] uno\n");
+    let e = env.json(&["get", "T-1"]);
+    assert_eq!(e["body"], "from stdin");
+    assert_eq!(e["fields"], json!({ "priority": "low", "tags": [] }));
+    assert_eq!(event_count(&env, "T-1"), 4);
+
+    // An invalid part leaves everything unchanged.
+    env.fail(&["edit", "T-1", "--title", "x", "--field", "priority=x"]);
+    env.fail(&["edit", "T-1", "--title", "", "--field", "priority=high"]);
+    assert_eq!(event_count(&env, "T-1"), 4);
+
+    // An empty value resets the field.
+    let e = env.json(&["edit", "T-1", "--field", "priority="]);
+    assert_eq!(e["fields"]["priority"], "med");
+    env.ok(&["new", "retro", "--title", "r", "--field", "period=w1"]);
+    assert!(
+        env.fail(&["edit", "RET-1", "--field", "period="])
+            .contains("is required")
+    );
+}
+
+#[test]
+fn entities_survive_config_changes() {
+    let env = Env::new();
+    new(&env, "inbox", "old");
+    env.edit_config(
+        "archived: { type: bool, default: false }",
+        "archived: { type: bool, default: false }\n      seen: { type: bool, default: false }\n      \
+         owner: { type: string, required: true }",
+    );
+    env.edit_config("prefix: INB", "prefix: INB\n    workflow: doc_review");
+    env.ok(&["list", "--yes"]);
+
+    // Missing fields count as their default and are only required once they are set.
+    assert_eq!(
+        ids(&env.json(&["list", "--where", "seen=false"])),
+        ["INB-1"]
+    );
+    assert_eq!(ids(&env.json(&["list", "--where", "owner="])), ["INB-1"]);
+    env.ok(&[
+        "edit",
+        "INB-1",
+        "--title",
+        "new",
+        "--field",
+        "archived=true",
+    ]);
+    assert!(
+        env.fail(&["edit", "INB-1", "--field", "owner="])
+            .contains("is required")
+    );
+
+    // An entity without a state can only enter the workflow at its start.
+    assert_eq!(env.json(&["get", "INB-1"])["state"], Value::Null);
+    let err = env.fail(&["move", "INB-1", "accepted"]);
+    assert!(err.contains("can only move to `draft`"), "{err}");
+    env.ok(&["move", "INB-1", "draft"]);
+    env.ok(&["move", "INB-1", "accepted"]);
+
+    // The same goes for one whose state was removed.
+    env.append(
+        "INB-1",
+        Payload::StateTransitioned {
+            from: None,
+            to: "gone".into(),
+        },
+    );
+    env.ok(&["move", "INB-1", "draft"]);
+}
+
+#[test]
+fn move_errors() {
+    let env = Env::new();
+    new(&env, "ticket", "one");
+    new(&env, "inbox", "idea");
+    let bad = |id: &str, state: &str, error: &str| {
+        let err = env.fail(&["move", id, state]);
+        assert!(err.contains(error), "{err}");
+    };
+    bad(
+        "T-1",
+        "ready",
+        "unknown state (known: done, in_progress, ready/",
+    );
+    bad("T-1", "ready/needs_decision", "already there");
+    bad("T-1", "done", "no transition from `ready/needs_decision`");
+    bad("INB-1", "done", "type `inbox` has no workflow");
+    bad("T-9", "done", "no entity `T-9`");
+}
+
+#[test]
+fn links_are_checked() {
+    let env = Env::new();
+    new(&env, "ticket", "one");
+    new(&env, "ticket", "two");
+    new(&env, "rfc", "doc");
+    let bad = |args: &[&str], error: &str| {
+        let err = env.fail(args);
+        assert!(err.contains(error), "{err}");
+    };
+    bad(
+        &["link", "RFC-1", "blocks", "T-1"],
+        "`blocks` cannot link rfc to ticket",
+    );
+    bad(
+        &["link", "T-1", "blocks", "RFC-1"],
+        "`blocks` cannot link ticket to rfc",
+    );
+    bad(&["link", "T-1", "likes", "T-2"], "unknown relation `likes`");
+    bad(&["link", "T-1", "blocks", "T-9"], "no entity `T-9`");
+    bad(&["link", "T-1", "blocks", "T-1"], "to itself");
+
+    env.ok(&["link", "T-1", "blocks", "T-2"]);
+    env.ok(&["link", "T-1", "blocks", "T-2"]);
+    assert_eq!(event_count(&env, "T-1"), 2);
+    let state = "[ready/needs_decision]";
+    assert_eq!(
+        env.ok(&["refs", "T-1"]),
+        format!("blocks -> T-2 {state} two\n")
+    );
+    assert_eq!(
+        env.ok(&["refs", "T-2"]),
+        format!("blocks <- T-1 {state} one\n")
+    );
+    bad(
+        &["unlink", "T-2", "blocks", "T-1"],
+        "no link `T-2 blocks T-1`",
+    );
+    env.ok(&["unlink", "T-1", "blocks", "T-2"]);
+    assert_eq!(env.json(&["refs", "T-2"]), json!([]));
+}
+
+#[test]
+fn symmetric_links_work_from_both_ends() {
+    let env = Env::new();
+    new(&env, "ticket", "one");
+    new(&env, "rfc", "doc");
+    env.ok(&["link", "T-1", "relates_to", "RFC-1"]);
+    env.ok(&["link", "RFC-1", "relates_to", "T-1"]);
+    for (id, other) in [("T-1", "RFC-1"), ("RFC-1", "T-1")] {
+        let refs = env.json(&["refs", id]);
+        assert_eq!(ids(&refs), [other]);
+        assert_eq!(refs[0]["direction"], "both");
+    }
+    env.ok(&["unlink", "RFC-1", "relates_to", "T-1"]);
+    assert_eq!(env.json(&["refs", "T-1"]), json!([]));
+}
+
+#[test]
+fn inline_refs() {
+    let env = Env::new();
+    new(&env, "ticket", "one");
+    let body = "[[T-1]] [[T-1]] [[T-9]] [[ -f x ]] [[";
+    let (success, out, err) = env.run(
+        &["new", "rfc", "--title", "d", "--body", body, "--json"],
+        "",
+    );
+    assert!(success);
+    let e: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(e["links"], json!([{ "rel": "relates_to", "dst": "T-1" }]));
+    assert_eq!(err, "warning: [[T-9]] not linked: no entity `T-9`\n");
+
+    // Already linked from the other end.
+    let e = env.json(&["edit", "T-1", "--body", "[[RFC-1]]"]);
+    assert_eq!(e["links"], json!([]));
+
+    env.edit_config("inline_refs: relates_to", "");
+    env.ok(&["edit", "RFC-1", "--body", "none"]);
+    env.ok(&["unlink", "T-1", "relates_to", "RFC-1"]);
+    env.ok(&["edit", "RFC-1", "--body", "[[T-1]]"]);
+    assert_eq!(env.json(&["refs", "T-1"]), json!([]));
+}
+
+#[test]
+fn list_filters() {
+    let env = Env::new();
+    env.ok(&["new", "ticket", "--title", "one", "--field", "tags=a,b"]);
+    env.ok(&[
+        "new",
+        "ticket",
+        "--title",
+        "two",
+        "--field",
+        "priority=high",
+    ]);
+    env.ok(&["new", "rfc", "--title", "doc"]);
+    env.ok(&["move", "T-2", WORKABLE]);
+    let list = |args: &[&str], expected: &[&str]| {
+        let out = env.json(&[&["list"], args].concat());
+        assert_eq!(ids(&out), expected, "{args:?}");
+    };
+    list(&[], &["T-1", "T-2", "RFC-1"]);
+    list(&["--type", "ticket"], &["T-1", "T-2"]);
+    list(&["--kind", "doc"], &["RFC-1"]);
+    list(&["--state", "ready"], &["T-1", "T-2"]);
+    list(&["--state", WORKABLE], &["T-2"]);
+    list(&["--where", "tags=b"], &["T-1"]);
+    list(&["--where", "tags=a,c"], &[]);
+    list(&["--where", "tags="], &["T-2"]);
+    list(&["--where", "priority=high", "--where", "tags=a"], &[]);
+    list(
+        &["--view", "workable", "--where", "priority=high"],
+        &["T-2"],
+    );
+    list(&["--view", "workable", "--where", "priority=low"], &[]);
+
+    for args in [
+        ["--type", "epic"],
+        ["--state", "redy"],
+        ["--where", "size=1"],
+        ["--where", "priority=urgent"],
+        ["--view", "mine"],
+    ] {
+        env.fail(&["list", args[0], args[1]]);
+    }
+}
+
+#[test]
+fn get_shows_everything() {
+    let env = Env::new();
+    for title in ["one", "two", "three"] {
+        new(&env, "ticket", title);
+    }
+    env.ok(&["link", "T-1", "blocks", "T-2"]);
+    env.ok(&["link", "T-3", "blocks", "T-2"]);
+    env.ok(&["edit", "T-1", "--body", "Some text"]);
+    env.ok(&["comment", "T-1", "noted"]);
+
+    let text = env.ok(&["get", "T-1"]);
+    for part in [
+        "T-1 [ready",
+        "priority: med",
+        "Some text",
+        "blocks -> T-2",
+        "mortz: noted",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(env.json(&["get", "T-1"]).get("context").is_none());
+    let context = |n: &str| env.json(&["get", "T-1", "--context", n])["context"].clone();
+    assert_eq!(ids(&context("1")), ["T-2"]);
+    assert_eq!(ids(&context("2")), ["T-2", "T-3"]);
+    assert_eq!(ids(&context("99")), ["T-2", "T-3"]);
+    assert!(env.fail(&["get", "T-9"]).contains("no entity `T-9`"));
+    assert!(
+        env.fail(&["comment", "T-9", "x"])
+            .contains("no entity `T-9`")
+    );
+}
+
+#[test]
+fn parallel_writers_get_their_own_ids() {
+    let env = Env::new();
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| new(&env, "ticket", "x"));
+        }
+    });
+    let mut found = env.json(&["list"]);
+    let found = found.as_array_mut().unwrap();
+    found.sort_by_key(|e| e["id"].as_str().unwrap().to_string());
+    let expected: Vec<_> = (1..=8).map(|n| format!("T-{n}")).collect();
+    assert_eq!(ids(&json!(found)), expected);
+}
