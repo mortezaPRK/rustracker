@@ -1,0 +1,93 @@
+pub mod cli;
+pub mod config;
+pub mod db;
+pub mod entities;
+pub mod event;
+pub mod history;
+pub mod schema;
+pub mod search;
+
+use std::io::Write;
+
+use anyhow::{Context, Result};
+use rusqlite::Connection;
+use serde::Serialize;
+
+use cli::{Cli, Command, EmbedCommand};
+use config::Config;
+
+/// Everything a command needs. `conn.transaction()` starts with `BEGIN IMMEDIATE`.
+pub struct Ctx {
+    pub config: Config,
+    pub conn: Connection,
+    pub actor: String,
+    pub json: bool,
+}
+
+/// Print a command's result to stdout: one JSON document with `--json`, otherwise text.
+/// Everything else (warnings, prompts, errors) goes to stderr.
+pub fn emit(json: bool, value: &impl Serialize, text: impl FnOnce() -> String) -> Result<()> {
+    let out = if json {
+        serde_json::to_string_pretty(value)?
+    } else {
+        text()
+    };
+    // Ignore errors such as a closed pipe (`rt list | head`).
+    let _ = writeln!(std::io::stdout(), "{}", out.trim_end());
+    Ok(())
+}
+
+pub fn run(cli: Cli) -> Result<()> {
+    let json = cli.json;
+    if let Command::Init = cli.command {
+        return config::init(cli.config.as_deref(), json);
+    }
+
+    let config = config::load(cli.config.as_deref())?;
+    let path = cli
+        .db
+        .or_else(|| config.db.clone())
+        .context("no database: set `db` in the config or pass --db")?;
+    let actor = cli
+        .actor
+        .or_else(|| config.actor.clone())
+        .or_else(|| std::env::var("USER").ok())
+        .context("no actor: set `actor` in the config or pass --actor")?;
+    let mut conn = db::open(&path)?;
+    schema::sync(&mut conn, &config, &actor, cli.yes, json)?;
+
+    let ctx = &mut Ctx {
+        config,
+        conn,
+        actor,
+        json,
+    };
+    match cli.command {
+        Command::Init => unreachable!(),
+        Command::New(args) => entities::new(ctx, args),
+        Command::Get(args) => entities::get(ctx, args),
+        Command::List(args) => entities::list(ctx, args),
+        Command::Edit(args) => entities::edit(ctx, args),
+        Command::Move(args) => entities::move_state(ctx, args),
+        Command::Link(args) => entities::link(ctx, args),
+        Command::Unlink(args) => entities::unlink(ctx, args),
+        Command::Refs(args) => entities::refs(ctx, args),
+        Command::Comment(args) => entities::comment(ctx, args),
+        Command::Search(args) => search::search(ctx, args),
+        Command::Embed { command } => match command {
+            EmbedCommand::Sync => search::embed_sync(ctx),
+            EmbedCommand::Enable(args) => search::embed_set(ctx, args, true),
+            EmbedCommand::Disable(args) => search::embed_set(ctx, args, false),
+        },
+        Command::Log(args) => history::log(ctx, args),
+        Command::Diff(args) => history::diff(ctx, args),
+        Command::Compact(args) => history::compact(ctx, args),
+        Command::Rebuild => {
+            let (events, entities) = db::rebuild(&mut ctx.conn)?;
+            let value = serde_json::json!({ "events": events, "entities": entities });
+            emit(json, &value, || {
+                format!("rebuilt {entities} entities from {events} events")
+            })
+        }
+    }
+}

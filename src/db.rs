@@ -1,0 +1,231 @@
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use jiff::Timestamp;
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use serde_json::{Value, json};
+use ulid::Ulid;
+
+use crate::event::{Entity, Event, Payload, apply, fold};
+use crate::search;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    entity_id TEXT,
+    kind TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    ts TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS events_entity ON events(entity_id);
+CREATE INDEX IF NOT EXISTS events_kind ON events(kind);
+CREATE TABLE IF NOT EXISTS entities (
+    id TEXT PRIMARY KEY,
+    type TEXT NOT NULL,
+    title TEXT NOT NULL,
+    state TEXT,
+    fields TEXT NOT NULL,
+    body TEXT NOT NULL,
+    embed INTEGER,
+    created_at TEXT NOT NULL,
+    comments TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS links (
+    src TEXT NOT NULL,
+    rel TEXT NOT NULL,
+    dst TEXT NOT NULL,
+    PRIMARY KEY (src, rel, dst)
+);
+CREATE INDEX IF NOT EXISTS links_dst ON links(dst);
+";
+
+pub fn open(path: &Path) -> Result<Connection> {
+    let at = || format!("cannot open database {}", path.display());
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(at)?;
+    }
+    let mut conn = Connection::open(path).with_context(at)?;
+    conn.busy_timeout(Duration::from_secs(10))?;
+    conn.pragma_update(None, "journal_mode", "WAL")
+        .with_context(at)?;
+    conn.set_transaction_behavior(TransactionBehavior::Immediate);
+    conn.execute_batch(SCHEMA).with_context(at)?;
+    conn.execute_batch(search::SCHEMA).with_context(at)?;
+    Ok(conn)
+}
+
+/// Append an event and project it into the read tables. Returns its seq.
+pub fn append(
+    tx: &Transaction,
+    actor: &str,
+    entity_id: Option<&str>,
+    payload: Payload,
+) -> Result<i64> {
+    let mut event = Event {
+        seq: 0,
+        event_id: Ulid::generate().to_string(),
+        entity_id: entity_id.map(String::from),
+        actor: actor.to_string(),
+        ts: format!("{:.3}", Timestamp::now()),
+        payload,
+    };
+    event.seq = insert_event(tx, None, &event)?;
+    if let Some(id) = entity_id {
+        save(tx, &apply(find(tx, id)?, &event)?)?;
+    }
+    Ok(event.seq)
+}
+
+/// Store an event without projecting it. `seq` overrides the next free number, so that
+/// compaction can put a snapshot in the place of the events it folded.
+pub fn insert_event(tx: &Transaction, seq: Option<i64>, event: &Event) -> Result<i64> {
+    let payload = serde_json::to_value(&event.payload)?;
+    tx.execute(
+        "INSERT INTO events (seq, event_id, entity_id, kind, actor, ts, payload)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            seq,
+            event.event_id,
+            event.entity_id,
+            payload["kind"].as_str(),
+            event.actor,
+            event.ts,
+            payload["payload"].to_string(),
+        ],
+    )?;
+    Ok(tx.last_insert_rowid())
+}
+
+/// Events in order, for one entity or for the whole database.
+pub fn events(conn: &Connection, entity_id: Option<&str>) -> Result<Vec<Event>> {
+    let mut stmt = conn.prepare(
+        "SELECT seq, event_id, entity_id, actor, ts, kind, payload FROM events
+         WHERE ?1 IS NULL OR entity_id = ?1 ORDER BY seq",
+    )?;
+    let mut rows = stmt.query([entity_id])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let seq = row.get(0)?;
+        let (kind, payload): (String, String) = (row.get(5)?, row.get(6)?);
+        out.push(Event {
+            seq,
+            event_id: row.get(1)?,
+            entity_id: row.get(2)?,
+            actor: row.get(3)?,
+            ts: row.get(4)?,
+            payload: parse_payload(&kind, &payload)
+                .with_context(|| format!("cannot read event {seq}"))?,
+        });
+    }
+    Ok(out)
+}
+
+pub fn parse_payload(kind: &str, payload: &str) -> Result<Payload> {
+    let payload: Value = serde_json::from_str(payload)?;
+    Ok(serde_json::from_value(
+        json!({ "kind": kind, "payload": payload }),
+    )?)
+}
+
+/// Next free ID for a prefix. Call it in the transaction that creates the entity.
+/// Entities are never deleted, so the highest existing number is the counter.
+pub fn next_id(tx: &Transaction, prefix: &str) -> Result<String> {
+    let start = format!("{prefix}-");
+    let n: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(CAST(substr(id, length(?1) + 1) AS INTEGER)), 0) + 1
+         FROM entities WHERE substr(id, 1, length(?1)) = ?1",
+        [&start],
+        |row| row.get(0),
+    )?;
+    Ok(format!("{start}{n}"))
+}
+
+const SELECT: &str = "SELECT id, type, title, state, fields, body, embed, created_at, comments,
+    (SELECT json_group_array(json_object('rel', rel, 'dst', dst)) FROM links WHERE src = id)
+    FROM entities";
+
+fn entity(row: &Row) -> Result<Entity> {
+    let text = |i| row.get::<_, String>(i);
+    Ok(Entity {
+        id: row.get(0)?,
+        type_name: row.get(1)?,
+        title: row.get(2)?,
+        state: row.get(3)?,
+        fields: serde_json::from_str(&text(4)?)?,
+        body: row.get(5)?,
+        embed: row.get(6)?,
+        created_at: row.get(7)?,
+        comments: serde_json::from_str(&text(8)?)?,
+        links: serde_json::from_str(&text(9)?)?,
+    })
+}
+
+pub fn find(conn: &Connection, id: &str) -> Result<Option<Entity>> {
+    conn.prepare_cached(&format!("{SELECT} WHERE id = ?1"))?
+        .query_row([id], |row| Ok(entity(row)))
+        .optional()?
+        .transpose()
+}
+
+pub fn load(conn: &Connection, id: &str) -> Result<Entity> {
+    find(conn, id)?.with_context(|| format!("no entity `{id}`"))
+}
+
+/// Every entity, oldest first.
+pub fn all(conn: &Connection) -> Result<Vec<Entity>> {
+    conn.prepare(&format!("{SELECT} ORDER BY created_at, length(id), id"))?
+        .query_map([], |row| Ok(entity(row)))?
+        .map(|e| e?)
+        .collect()
+}
+
+/// `(rel, src)` of every link pointing at `id`. Outgoing links are in `Entity::links`.
+pub fn incoming(conn: &Connection, id: &str) -> Result<Vec<(String, String)>> {
+    let mut stmt =
+        conn.prepare_cached("SELECT rel, src FROM links WHERE dst = ?1 ORDER BY rel, src")?;
+    let rows = stmt.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn save(tx: &Transaction, e: &Entity) -> Result<()> {
+    tx.prepare_cached(
+        "INSERT OR REPLACE INTO entities
+         (id, type, title, state, fields, body, embed, created_at, comments)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    )?
+    .execute(params![
+        e.id,
+        e.type_name,
+        e.title,
+        e.state,
+        serde_json::to_string(&e.fields)?,
+        e.body,
+        e.embed,
+        e.created_at,
+        serde_json::to_string(&e.comments)?,
+    ])?;
+    tx.prepare_cached("DELETE FROM links WHERE src = ?1")?
+        .execute([&e.id])?;
+    for link in &e.links {
+        tx.prepare_cached("INSERT INTO links (src, rel, dst) VALUES (?1, ?2, ?3)")?
+            .execute([&e.id, &link.rel, &link.dst])?;
+    }
+    search::index(tx, e)
+}
+
+/// Recreate the read tables from events. Returns the number of events and entities.
+pub fn rebuild(conn: &mut Connection) -> Result<(usize, usize)> {
+    let tx = conn.transaction()?;
+    tx.execute_batch("DELETE FROM entities; DELETE FROM links;")?;
+    search::clear(&tx)?;
+    let events = events(&tx, None)?;
+    let entities = fold(&events)?;
+    for entity in entities.values() {
+        save(&tx, entity)?;
+    }
+    tx.commit()?;
+    Ok((events.len(), entities.len()))
+}
