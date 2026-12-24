@@ -45,3 +45,12 @@ Use `--json` for machine-readable results on stdout and check the exit code and 
 ```sh
 rt --config config.yaml --db tracker.db list --json --yes --actor review-agent
 ```
+
+Several agents can share a tracker without overwriting each other. Every entity has a `version`, shown by `get`, `list`, `new`, `edit` and `move` (`v2` in text output). Pass the one you read to `edit` and `move`:
+
+```sh
+rt --config config.yaml --db tracker.db get T-1 --json   # "version": 2
+rt --config config.yaml --db tracker.db edit T-1 --version 2 --title 'Investigate retry limits' --json
+```
+
+If the entity has changed since, the command fails without writing anything, and `--json` adds `expected_version` and `current_version` to the error. Read the entity again, reconsider the change, and retry with the new version; do not just resend the old edit. For consecutive edits, use the version each one returns. Comments, links and embed settings need no version, but they can change it.

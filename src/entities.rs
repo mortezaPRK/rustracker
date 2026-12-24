@@ -33,6 +33,31 @@ struct Details {
     refs: Vec<Ref>,
 }
 
+/// `edit` or `move` was given a version that is not the current one.
+#[derive(Debug)]
+pub struct StaleVersion {
+    id: String,
+    pub expected: i64,
+    pub current: i64,
+}
+
+impl std::fmt::Display for StaleVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let StaleVersion {
+            id,
+            expected,
+            current,
+        } = self;
+        write!(
+            f,
+            "stale version: expected {id} at version {expected}, but it is at version {current}; \
+             nothing was changed, re-read it with `rt get {id}` and retry"
+        )
+    }
+}
+
+impl std::error::Error for StaleVersion {}
+
 pub fn new(ctx: &mut Ctx, args: NewArgs) -> Result<()> {
     let body = args.body.read()?.unwrap_or_default();
     check_title(&args.title)?;
@@ -62,7 +87,7 @@ pub fn edit(ctx: &mut Ctx, args: EditArgs) -> Result<()> {
 
     let tx = schema::write(&mut ctx.conn, &ctx.schema_hash)?;
     let id = args.id.as_str();
-    let entity = db::load(&tx, id)?;
+    let entity = load_version(&tx, id, args.version)?;
     let append = |payload| db::append(&tx, &ctx.actor, Some(id), payload);
     if !args.fields.is_empty() {
         let ty = ctx.config.entity_type(&entity.type_name)?;
@@ -88,7 +113,7 @@ pub fn edit(ctx: &mut Ctx, args: EditArgs) -> Result<()> {
 
 pub fn move_state(ctx: &mut Ctx, args: MoveArgs) -> Result<()> {
     let tx = schema::write(&mut ctx.conn, &ctx.schema_hash)?;
-    let entity = db::load(&tx, &args.id)?;
+    let entity = load_version(&tx, &args.id, args.version)?;
     if let Some(problem) = workflow::problem(&tx, &ctx.config, &entity, &args.state)? {
         bail!("cannot move {} to `{}`: {problem}", args.id, args.state);
     }
@@ -252,6 +277,19 @@ fn in_view(conn: &Connection, config: &Config, entity: &Entity, view: &View) -> 
     }
 }
 
+/// Call it in the transaction that writes, so that nothing can change in between.
+fn load_version(tx: &Transaction, id: &str, expected: i64) -> Result<Entity> {
+    let entity = db::load(tx, id)?;
+    if entity.version != expected {
+        bail!(StaleVersion {
+            id: entity.id,
+            expected,
+            current: entity.version,
+        });
+    }
+    Ok(entity)
+}
+
 fn check_title(title: &str) -> Result<()> {
     ensure!(!title.trim().is_empty(), "the title is empty");
     Ok(())
@@ -404,7 +442,8 @@ fn lines<T>(items: &[T], line: impl Fn(&T) -> String) -> String {
 }
 
 fn entity_line(e: &Entity) -> String {
-    line(&e.id, e.state.as_deref(), &e.title)
+    let id = format!("{} v{}", e.id, e.version);
+    line(&id, e.state.as_deref(), &e.title)
 }
 
 fn ref_line(r: &Ref) -> String {

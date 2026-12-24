@@ -165,7 +165,8 @@ pub fn next_id(tx: &Transaction, prefix: &str) -> Result<String> {
 }
 
 const SELECT: &str = "SELECT id, type, title, state, fields, body, embed, created_at, comments,
-    (SELECT json_group_array(json_object('rel', rel, 'dst', dst)) FROM links WHERE src = id)
+    (SELECT json_group_array(json_object('rel', rel, 'dst', dst)) FROM links WHERE src = id),
+    (SELECT MAX(seq) FROM events WHERE entity_id = id)
     FROM entities";
 
 fn entity(row: &Row) -> Result<Entity> {
@@ -181,6 +182,7 @@ fn entity(row: &Row) -> Result<Entity> {
         created_at: row.get(7)?,
         comments: serde_json::from_str(&text(8)?)?,
         links: serde_json::from_str(&text(9)?)?,
+        version: row.get(10)?,
     })
 }
 

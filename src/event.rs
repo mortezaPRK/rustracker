@@ -61,6 +61,9 @@ pub enum Payload {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entity {
     pub id: String,
+    /// Seq of the entity's last event.
+    #[serde(default)]
+    pub version: i64,
     #[serde(rename = "type")]
     pub type_name: String,
     pub title: String,
@@ -91,7 +94,10 @@ pub struct Comment {
 pub fn apply(current: Option<Entity>, event: &Event) -> Result<Entity> {
     let id = event.entity_id.as_deref().context("not an entity event")?;
     if let Payload::Snapshot(entity) = &event.payload {
-        return Ok(entity.clone());
+        return Ok(Entity {
+            version: event.seq,
+            ..entity.clone()
+        });
     }
     if let Payload::EntityCreated {
         type_name,
@@ -104,6 +110,7 @@ pub fn apply(current: Option<Entity>, event: &Event) -> Result<Entity> {
         ensure!(current.is_none(), "{id} already exists");
         return Ok(Entity {
             id: id.to_string(),
+            version: event.seq,
             type_name: type_name.clone(),
             title: title.clone(),
             state: state.clone(),
@@ -117,6 +124,7 @@ pub fn apply(current: Option<Entity>, event: &Event) -> Result<Entity> {
     }
 
     let mut entity = current.with_context(|| format!("no entity `{id}`"))?;
+    entity.version = event.seq;
     match event.payload.clone() {
         Payload::FieldsPatched { fields } => {
             for (key, value) in fields {

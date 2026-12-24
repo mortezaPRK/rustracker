@@ -148,9 +148,13 @@ fn vector_search_returns_the_entity_version_it_ranked() {
         env.dir.path().join("fake.sh"),
         r#"
 cat >/dev/null
-"$1" edit ADR-1 --title Changed >/dev/null || exit 1
+"$1" edit ADR-1 --version VERSION --title Changed >/dev/null || exit 1
 echo '[1, 0, 0.1]'
-"#,
+"#
+        .replace(
+            "VERSION",
+            &env.json(&["get", "ADR-1"])["version"].to_string(),
+        ),
     )
     .unwrap();
     let hits = env.json(&["search", "feline", "--mode", "vec"]);
