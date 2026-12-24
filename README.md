@@ -4,7 +4,18 @@ A local tracker and docs store for solo developers and their AI agents. `rt` kee
 
 ## Install
 
-With stable Rust, run this from the repository:
+Download the latest [release](https://github.com/mortezaPRK/rustracker/releases) for Linux (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) or macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`):
+
+```sh
+target=aarch64-apple-darwin
+url=https://github.com/mortezaPRK/rustracker/releases/latest/download
+curl -fsSLO "$url/rt-$target.tar.gz" -O "$url/SHA256SUMS"
+grep "rt-$target.tar.gz" SHA256SUMS | shasum -a 256 -c -
+tar -xzf "rt-$target.tar.gz" rt
+mkdir -p ~/.local/bin && mv rt ~/.local/bin/
+```
+
+Or, with stable Rust, run this from the repository:
 
 ```sh
 cargo install --path .
