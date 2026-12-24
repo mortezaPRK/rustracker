@@ -1,0 +1,181 @@
+mod common;
+
+use common::Env;
+use rustracker::{db, event::Payload};
+use serde_json::{Value, json};
+
+/// Gives texts about cats and dogs their own directions, and records every call.
+const FAKE: &str = r#"
+text=$(cat)
+echo x >> calls
+a=0 b=0
+case "$text" in *cat*|*feline*) a=1 ;; esac
+case "$text" in *dog*|*canine*) b=1 ;; esac
+echo "[$a, $b, 0.1]"
+"#;
+
+fn add(env: &Env, id: &str, type_name: &str, title: &str, body: &str, fields: Value) {
+    let payload = Payload::EntityCreated {
+        type_name: type_name.into(),
+        title: title.into(),
+        fields: fields.as_object().unwrap().clone(),
+        body: body.into(),
+        state: None,
+    };
+    env.append(id, payload);
+}
+
+fn seed() -> Env {
+    let env = Env::new();
+    add(&env, "ADR-1", "adr", "Pets", "We keep a cat.", json!({}));
+    add(&env, "ADR-2", "adr", "Guard", "We keep a dog.", json!({}));
+    add(
+        &env,
+        "T-1",
+        "ticket",
+        "Buy food",
+        "for the cat, see [[ADR-2]]",
+        json!({ "priority": "high", "tags": ["shopping"] }),
+    );
+    env
+}
+
+/// Use the fake provider, through a local config.
+fn fake_provider(env: &Env, command: &str) {
+    std::fs::write(env.dir.path().join("fake.sh"), FAKE).unwrap();
+    let config = format!("embeddings: {{ provider: command, command: {command} }}\n");
+    std::fs::write(env.dir.path().join("rustracker.yaml"), config).unwrap();
+}
+
+fn calls(env: &Env) -> usize {
+    std::fs::read_to_string(env.dir.path().join("calls")).map_or(0, |calls| calls.lines().count())
+}
+
+fn ids(env: &Env, args: &[&str]) -> Vec<String> {
+    let hits = env.json(&[&["search"], args].concat());
+    let hits = hits.as_array().unwrap().iter();
+    hits.map(|hit| hit["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn full_text_search_covers_title_body_and_fields() {
+    let env = seed();
+    assert_eq!(ids(&env, &["pets", "--mode", "fts"]), ["ADR-1"]);
+    assert_eq!(ids(&env, &["shopping"]), ["T-1"]);
+    assert_eq!(ids(&env, &["keep dog"]), ["ADR-2"]);
+    assert_eq!(ids(&env, &["cat", "--type", "ticket"]), ["T-1"]);
+    assert_eq!(ids(&env, &["cat", "--limit", "1"]).len(), 1);
+    assert_eq!(
+        env.json(&["search", "pets"]),
+        json!([{ "id": "ADR-1", "type": "adr", "title": "Pets", "state": null }])
+    );
+    assert_eq!(env.ok(&["search", "pets"]), "ADR-1  Pets\n");
+    assert_eq!(env.ok(&["search", "nothing"]), "no results\n");
+    assert!(
+        env.fail(&["search", "cat", "--type", "x"])
+            .contains("unknown type")
+    );
+}
+
+#[test]
+fn punctuation_is_not_fts_syntax() {
+    let env = seed();
+    assert_eq!(ids(&env, &["ADR-2"]), ["T-1"]);
+    assert_eq!(ids(&env, &["[[ADR-2]]"]), ["T-1"]);
+    for query in [
+        "T-1", "\"", "\"\"", "a \"b", "cat*", "NEAR(", "-", "title:x", "AND", "^", "'", "",
+    ] {
+        env.ok(&["search", query]);
+    }
+}
+
+#[test]
+fn index_follows_changes_and_rebuild() {
+    let env = seed();
+    env.append(
+        "ADR-1",
+        Payload::BodyUpdated {
+            body: "We keep a parrot.".into(),
+        },
+    );
+    assert_eq!(ids(&env, &["parrot"]), ["ADR-1"]);
+    assert_eq!(ids(&env, &["cat"]), ["T-1"]);
+    env.ok(&["rebuild"]);
+    assert_eq!(ids(&env, &["parrot"]), ["ADR-1"]);
+    assert_eq!(ids(&env, &["keep"]).len(), 2);
+}
+
+#[test]
+fn sync_is_incremental_and_follows_opt_in() {
+    let env = seed();
+    fake_provider(&env, "[sh, fake.sh]");
+    let sync = || env.json(&["embed", "sync"]);
+    let counts = |embedded, removed, unchanged| json!({ "embedded": embedded, "removed": removed, "unchanged": unchanged });
+
+    // Tickets are not embedded unless enabled.
+    assert_eq!(sync(), counts(2, 0, 0));
+    assert_eq!(sync(), counts(0, 0, 2));
+    env.ok(&["rebuild"]);
+    assert_eq!(sync(), counts(0, 0, 2));
+    assert_eq!(calls(&env), 2);
+
+    env.ok(&["embed", "enable", "T-1"]);
+    env.ok(&["embed", "disable", "ADR-2"]);
+    env.ok(&["embed", "disable", "ADR-2"]);
+    assert_eq!(sync(), counts(1, 1, 1));
+    let conn = db::open(&env.db()).unwrap();
+    assert_eq!(db::events(&conn, Some("ADR-2")).unwrap().len(), 2);
+    assert!(env.fail(&["embed", "enable", "T-9"]).contains("T-9"));
+
+    env.append(
+        "ADR-1",
+        Payload::BodyUpdated {
+            body: (0..700).map(|i| format!("w{i} ")).collect(),
+        },
+    );
+    assert_eq!(sync(), counts(3, 1, 1));
+}
+
+#[test]
+fn vector_and_hybrid_search() {
+    let env = seed();
+    fake_provider(&env, "[sh, fake.sh]");
+    env.ok(&["embed", "sync"]);
+
+    // No word matches, only the vectors do. The ticket is not embedded.
+    assert_eq!(ids(&env, &["feline", "--mode", "vec"]), ["ADR-1", "ADR-2"]);
+    assert_eq!(ids(&env, &["canine", "--mode", "vec"]), ["ADR-2", "ADR-1"]);
+    assert_eq!(ids(&env, &["feline", "--mode", "fts"]), [""; 0]);
+    assert_eq!(ids(&env, &["feline"]), ["ADR-1", "ADR-2"]);
+    // First in both rankings beats first in one.
+    assert_eq!(ids(&env, &["dog"])[0], "ADR-2");
+
+    env.ok(&["embed", "disable", "ADR-1"]);
+    assert_eq!(ids(&env, &["feline", "--mode", "vec"]), ["ADR-2"]);
+}
+
+#[test]
+fn hybrid_falls_back_to_full_text() {
+    let env = seed();
+    // No vectors yet, so the provider is not called.
+    fake_provider(&env, "[sh, fake.sh]");
+    assert_eq!(ids(&env, &["pets"]), ["ADR-1"]);
+    assert!(
+        env.fail(&["search", "pets", "--mode", "vec"])
+            .contains("embed sync")
+    );
+    assert_eq!(calls(&env), 0);
+
+    env.ok(&["embed", "sync"]);
+    // The same model name keeps the stored vectors usable while the provider is broken.
+    let config = "embeddings: { provider: command, command: [\"false\"], model: \"sh fake.sh\" }\n";
+    std::fs::write(env.dir.path().join("rustracker.yaml"), config).unwrap();
+    let (success, stdout, stderr) = env.run(&["search", "pets"], "");
+    assert!(success && stdout.contains("ADR-1"), "{stdout}{stderr}");
+    assert!(stderr.contains("full-text results only"), "{stderr}");
+    assert!(
+        env.fail(&["search", "pets", "--mode", "vec"])
+            .contains("command failed")
+    );
+}
