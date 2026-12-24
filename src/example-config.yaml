@@ -1,0 +1,64 @@
+db: ~/.local/share/rustracker/tracker.db
+actor: mortz
+inline_refs: relates_to        # optional; [[ID]] in a body creates this link
+
+embeddings:                    # optional; not part of the schema hash
+  provider: openai-compat      # or: command
+  endpoint: http://localhost:11434/v1/embeddings
+  model: nomic-embed-text
+  api_key_env: OPENAI_API_KEY  # optional
+  # command: ["my-embedder"]   # provider: command -> text on stdin, JSON float array on stdout
+
+relations:
+  blocks:
+    from: [ticket]
+    to: [ticket]
+  relates_to:
+    from: [ticket, rfc, prd, adr, retro, inbox]
+    to: [ticket, rfc, prd, adr, retro, inbox]
+    symmetric: true
+
+workflows:
+  ticket_flow:
+    initial: ready/needs_decision
+    states:
+      ready: { substates: [can_be_worked_on, needs_decision, blocked] }
+      in_progress: {}
+      done: {}
+    transitions:
+      - { from: ready/*, to: ready/* }
+      - from: ready/can_be_worked_on
+        to: in_progress
+        guards:
+          - { incoming_rel: blocks, must_be_in: [done] }
+      - { from: in_progress, to: [done, ready/blocked, ready/needs_decision] }
+      - { from: done, to: ready/can_be_worked_on }
+  doc_review:
+    initial: draft
+    states: { draft: {}, accepted: {}, deprecated: {} }
+    transitions:
+      - { from: draft, to: [accepted, deprecated] }
+      - { from: accepted, to: deprecated }
+
+types:
+  ticket:
+    kind: tracker            # tracker | doc
+    prefix: T                # IDs: T-1, T-2 ... default: uppercased type name
+    workflow: ticket_flow    # optional
+    embed: false
+    fields:
+      priority: { type: enum, values: [low, med, high], default: med }
+      tags: { type: list<string>, default: [] }
+  inbox:
+    kind: tracker
+    prefix: INB
+    fields:
+      archived: { type: bool, default: false }
+  rfc:   { kind: doc, prefix: RFC, workflow: doc_review, embed: true, fields: { area: { type: string } } }
+  prd:   { kind: doc, prefix: PRD, workflow: doc_review, embed: true, fields: { target_release: { type: string } } }
+  adr:   { kind: doc, prefix: ADR, workflow: doc_review, embed: true, fields: { decided_at: { type: date } } }
+  retro: { kind: doc, prefix: RET, embed: true, fields: { period: { type: string, required: true } } }
+
+views:
+  workable: { type: ticket, state: ready/can_be_worked_on, can_transition_to: in_progress }
+  open_inbox: { type: inbox, where: { archived: false } }
