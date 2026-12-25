@@ -198,3 +198,48 @@ fn constraints_are_checked_against_the_history() {
             .contains("RFC-1 already has")
     );
 }
+
+#[test]
+fn any_field_name_can_be_unique() {
+    let env = Env::new();
+    let names = [
+        "external.id",
+        "a b",
+        "it's",
+        "a\"b",
+        "a\\b",
+        "é[0]",
+        "nul\0",
+    ];
+    let fields: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let name = Value::from(*name);
+            format!("{name}: {{ type: string, unique: true }}")
+        })
+        .collect();
+    env.edit_config(AREA, &fields.join(", "));
+    env.ok(&["list", "--yes"]);
+    for (i, name) in names.iter().enumerate() {
+        // A NUL cannot be passed on the command line.
+        if name.contains('\0') {
+            continue;
+        }
+        let field = format!("{name}=x");
+        env.ok(&rfc("a", &field));
+        let err = env.fail(&rfc("b", &field));
+        assert!(err.contains("already has \"x\""), "{name}: {err}");
+        let found = env.json(&["list", "--type", "rfc", "--where", &field]);
+        assert_eq!(ids(&found), [format!("RFC-{}", i + 1)], "{name}");
+
+        // The database itself enforces it too.
+        let conn = db::open(&env.db()).unwrap();
+        let copy = "INSERT INTO entities (id, type, title, fields, body, created_at, comments)
+                    SELECT 'copy', type, title, fields, body, created_at, comments
+                    FROM entities WHERE id = ?1";
+        assert!(
+            conn.execute(copy, [format!("RFC-{}", i + 1)]).is_err(),
+            "{name}"
+        );
+    }
+}
