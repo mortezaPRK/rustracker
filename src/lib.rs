@@ -7,7 +7,7 @@ pub mod history;
 pub mod schema;
 pub mod search;
 
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 
 use anyhow::{Context, Result};
 use rusqlite::Connection;
@@ -33,9 +33,12 @@ pub fn emit(json: bool, value: &impl Serialize, text: impl FnOnce() -> String) -
     } else {
         text()
     };
-    // Ignore errors such as a closed pipe (`rt list | head`).
-    let _ = writeln!(std::io::stdout(), "{}", out.trim_end());
-    Ok(())
+    let mut stdout = std::io::stdout().lock();
+    match writeln!(stdout, "{}", out.trim_end()).and_then(|()| stdout.flush()) {
+        // The reader has seen enough (`rt list | head`).
+        Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(e).context("cannot write the output"),
+        _ => Ok(()),
+    }
 }
 
 pub fn run(cli: Cli) -> Result<()> {
