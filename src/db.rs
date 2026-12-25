@@ -237,7 +237,8 @@ pub fn matching(
 ) -> Result<Vec<Entity>> {
     let state = state.map(|s| s.strip_suffix("/*").unwrap_or(s));
     let mut conditions = vec![
-        "(?1 IS NULL OR state = ?1 OR substr(state, 1, length(?1) + 1) = ?1 || '/')".to_string(),
+        // A range, because `length` stops at a NUL. '0' follows '/'.
+        "(?1 IS NULL OR state = ?1 OR state >= ?1 || '/' AND state < ?1 || '0')".to_string(),
     ];
     let mut values = vec![state.map_or(Sql::Null, |s| Sql::Text(s.to_string()))];
     // SQLite only uses a partial index if the query repeats its condition literally.
