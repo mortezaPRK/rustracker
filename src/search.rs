@@ -131,7 +131,8 @@ pub fn search(ctx: &mut Ctx, args: SearchArgs) -> Result<()> {
 
     let mut hits = Vec::new();
     for id in fuse(rankings).into_iter().take(args.limit) {
-        let e = db::load(&tx, &id)?;
+        let mut e = db::load(&tx, &id)?;
+        ctx.config.hide_stale_state(&mut e);
         hits.push(Hit {
             id,
             type_name: e.type_name,

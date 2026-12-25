@@ -9,6 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use crate::entities::to_text;
+use crate::event::Entity;
 
 pub const EXAMPLE: &str = include_str!("example-config.yaml");
 const SCHEMA_KEYS: [&str; 4] = ["relations", "workflows", "types", "views"];
@@ -247,6 +248,23 @@ impl Config {
     pub fn workflow_of(&self, type_name: &str) -> Option<&Workflow> {
         let name = self.types.get(type_name)?.workflow.as_ref()?;
         self.workflows.get(name)
+    }
+
+    /// Whether `state` is one the type's current workflow defines.
+    pub fn has_state(&self, type_name: &str, state: &str) -> bool {
+        self.workflow_of(type_name)
+            .is_some_and(|w| w.states().iter().any(|s| s == state))
+    }
+
+    /// A type that no longer has a workflow has no state, whatever its history says.
+    pub fn hide_stale_state(&self, entity: &mut Entity) {
+        if self
+            .types
+            .get(&entity.type_name)
+            .is_some_and(|t| t.workflow.is_none())
+        {
+            entity.state = None;
+        }
     }
 
     pub fn prefix_of(&self, type_name: &str) -> String {
