@@ -433,6 +433,13 @@ fn list_filters() {
     list(&["--where", "tags=a,c"], &[]);
     list(&["--where", "tags="], &["T-2"]);
     list(&["--where", "priority=high", "--where", "tags=a"], &[]);
+    list(&["--where", "tags=a", "--where", "tags=b"], &["T-1"]);
+    list(&["--where", "tags=a", "--where", "tags=c"], &[]);
+    list(
+        &["--where", "priority=med", "--where", "priority=high"],
+        &[],
+    );
+    env.fail(&["list", "--where", "priority=x", "--where", "priority=med"]);
     list(
         &["--view", "workable", "--where", "priority=high"],
         &["T-2"],
