@@ -220,8 +220,11 @@ pub fn list(ctx: &mut Ctx, args: ListArgs) -> Result<()> {
         })?);
     }
 
+    // `in_view` below checks every filter; these two only narrow what is read.
+    let type_name = views.iter().find_map(|v| v.type_name.as_deref());
+    let state = views.iter().find_map(|v| v.state.as_deref());
     let mut found = Vec::new();
-    'entities: for entity in db::all(&ctx.conn)? {
+    'entities: for entity in db::matching(&ctx.conn, type_name, state)? {
         let kind = config.types.get(&entity.type_name).map(|t| t.kind);
         if args.kind.is_some() && args.kind != kind {
             continue;

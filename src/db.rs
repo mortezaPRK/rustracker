@@ -57,6 +57,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     conn.set_transaction_behavior(TransactionBehavior::Immediate);
     conn.execute_batch(SCHEMA).with_context(at)?;
     conn.execute_batch(search::SCHEMA).with_context(at)?;
+    search::migrate(&mut conn).with_context(at)?;
     Ok(conn)
 }
 
@@ -121,10 +122,15 @@ pub fn insert_event(tx: &Transaction, seq: Option<i64>, event: &Event) -> Result
 
 /// Events in order, for one entity or for the whole database.
 pub fn events(conn: &Connection, entity_id: Option<&str>) -> Result<Vec<Event>> {
-    let mut stmt = conn.prepare(
+    // One query with `?1 IS NULL OR entity_id = ?1` could not use the index.
+    let filter = match entity_id {
+        Some(_) => "entity_id = ?1",
+        None => "?1 IS NULL",
+    };
+    let mut stmt = conn.prepare(&format!(
         "SELECT seq, event_id, entity_id, actor, ts, kind, payload FROM events
-         WHERE ?1 IS NULL OR entity_id = ?1 ORDER BY seq",
-    )?;
+         WHERE {filter} ORDER BY seq"
+    ))?;
     let mut rows = stmt.query([entity_id])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
@@ -199,10 +205,25 @@ pub fn load(conn: &Connection, id: &str) -> Result<Entity> {
 
 /// Every entity, oldest first.
 pub fn all(conn: &Connection) -> Result<Vec<Entity>> {
-    conn.prepare(&format!("{SELECT} ORDER BY created_at, length(id), id"))?
-        .query_map([], |row| Ok(entity(row)))?
-        .map(|e| e?)
-        .collect()
+    matching(conn, None, None)
+}
+
+/// Every entity of this type and state (`ready` includes `ready/*`), oldest first. Filtering here
+/// saves reading and parsing the others.
+pub fn matching(
+    conn: &Connection,
+    type_name: Option<&str>,
+    state: Option<&str>,
+) -> Result<Vec<Entity>> {
+    let state = state.map(|s| s.strip_suffix("/*").unwrap_or(s));
+    conn.prepare(&format!(
+        "{SELECT} WHERE (?1 IS NULL OR type = ?1)
+         AND (?2 IS NULL OR state = ?2 OR substr(state, 1, length(?2) + 1) = ?2 || '/')
+         ORDER BY created_at, length(id), id"
+    ))?
+    .query_map([type_name, state], |row| Ok(entity(row)))?
+    .map(|e| e?)
+    .collect()
 }
 
 /// `(rel, src)` of every link pointing at `id`. Outgoing links are in `Entity::links`.

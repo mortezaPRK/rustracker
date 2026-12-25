@@ -427,6 +427,7 @@ fn list_filters() {
     list(&["--type", "ticket"], &["T-1", "T-2"]);
     list(&["--kind", "doc"], &["RFC-1"]);
     list(&["--state", "ready"], &["T-1", "T-2"]);
+    list(&["--state", "ready/*"], &["T-1", "T-2"]);
     list(&["--state", WORKABLE], &["T-2"]);
     list(&["--where", "tags=b"], &["T-1"]);
     list(&["--where", "tags=a,c"], &[]);

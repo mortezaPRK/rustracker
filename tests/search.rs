@@ -107,6 +107,24 @@ fn index_follows_changes_and_rebuild() {
 }
 
 #[test]
+fn an_index_without_fts_rows_is_migrated() {
+    let env = seed();
+    let conn = rusqlite::Connection::open(env.db()).unwrap();
+    // As written by a version that had no `fts_rows`.
+    conn.execute_batch("DROP TABLE fts_rows; UPDATE fts SET rowid = rowid + 100;")
+        .unwrap();
+    env.append(
+        "ADR-1",
+        Payload::BodyUpdated {
+            body: "We keep a parrot.".into(),
+        },
+    );
+    assert_eq!(ids(&env, &["parrot", "--mode", "fts"]), ["ADR-1"]);
+    let count = |sql| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT COUNT(*) FROM fts"), 3);
+}
+
+#[test]
 fn compaction_and_rebuild_preserve_search_results() {
     let env = Env::new();
     fake_provider(&env, "[sh, fake.sh]");
