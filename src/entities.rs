@@ -275,7 +275,7 @@ fn indexed_filters<'a>(
     config: &Config,
     type_name: Option<&str>,
     views: &[&'a View],
-) -> Vec<(&'a str, Value)> {
+) -> Vec<db::FieldFilter<'a>> {
     let Some(ty) = type_name.and_then(|name| config.types.get(name)) else {
         return Vec::new();
     };
@@ -285,9 +285,12 @@ fn indexed_filters<'a>(
         .filter_map(|(name, wanted)| {
             let field = ty.fields.get(name).filter(|f| f.unique || f.index)?;
             let value = field.parse(&to_text(wanted)).ok()?;
-            // Entities without a value match the default, which the index cannot find.
             let default = field.default.as_ref().and_then(|d| field.check(d).ok());
-            (!value.is_null() && default.as_ref() != Some(&value)).then_some((name.as_str(), value))
+            (!value.is_null()).then(|| db::FieldFilter {
+                name: name.as_str(),
+                or_unset: default.as_ref() == Some(&value),
+                value,
+            })
         })
         .collect()
 }
