@@ -21,6 +21,7 @@ pub const SCHEMA: &str = "
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(id UNINDEXED, title, body, fields);
 CREATE TABLE IF NOT EXISTS chunks (entity_id TEXT NOT NULL, hash TEXT NOT NULL, text TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS chunks_entity ON chunks(entity_id);
+CREATE INDEX IF NOT EXISTS chunks_hash ON chunks(hash);
 CREATE TABLE IF NOT EXISTS vectors (
     model TEXT NOT NULL,
     hash TEXT NOT NULL,
@@ -294,22 +295,51 @@ pub fn embed_sync(ctx: &mut Ctx) -> Result<()> {
     tx.commit()?;
 
     // No transaction is held while the provider runs, and each vector is kept if a later one fails.
+    // An entity may be edited or opted out meanwhile, so each chunk is checked again before it is
+    // sent and before its vector is stored.
+    let mut embedded = 0;
     for (hash, text) in &missing {
+        let tx = schema::write(&mut ctx.conn, &ctx.schema_hash)?;
+        let wanted = is_wanted(&tx, &ctx.config, hash)?;
+        tx.commit()?;
+        if !wanted {
+            continue;
+        }
         let blob: Vec<u8> = embed(provider, text)?
             .iter()
             .flat_map(|x| x.to_le_bytes())
             .collect();
-        ctx.conn.execute(
-            "INSERT OR REPLACE INTO vectors (model, hash, vector) VALUES (?1, ?2, ?3)",
-            params![model, hash, blob],
-        )?;
+        let tx = schema::write(&mut ctx.conn, &ctx.schema_hash)?;
+        if is_wanted(&tx, &ctx.config, hash)? {
+            tx.execute(
+                "INSERT OR REPLACE INTO vectors (model, hash, vector) VALUES (?1, ?2, ?3)",
+                params![model, hash, blob],
+            )?;
+            embedded += 1;
+        }
+        tx.commit()?;
     }
 
-    let (embedded, removed) = (missing.len(), stale.len());
+    let removed = stale.len();
     let value = json!({ "embedded": embedded, "removed": removed, "unchanged": unchanged });
     emit(ctx.json, &value, || {
         format!("embedded {embedded} chunks, removed {removed}, unchanged {unchanged}")
     })
+}
+
+/// Whether a current chunk with this content belongs to an entity that is opted in.
+fn is_wanted(conn: &Connection, config: &Config, hash: &str) -> Result<bool> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT e.type, e.embed FROM chunks c JOIN entities e ON e.id = c.entity_id
+         WHERE c.hash = ?1",
+    )?;
+    let mut rows = stmt.query([hash])?;
+    while let Some(row) = rows.next()? {
+        if opted_in(config, &row.get::<_, String>(0)?, row.get(1)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub fn embed_set(ctx: &mut Ctx, args: IdArgs, embed: bool) -> Result<()> {

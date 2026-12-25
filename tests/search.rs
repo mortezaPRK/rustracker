@@ -254,3 +254,27 @@ fn hybrid_falls_back_to_full_text() {
             .contains("command failed")
     );
 }
+
+#[test]
+fn sync_sends_nothing_that_was_opted_out_meanwhile() {
+    let env = seed();
+    let rt = json!(env!("CARGO_BIN_EXE_rt"));
+    fake_provider(&env, &format!("[sh, fake.sh, {rt}]"));
+    // The first call opts both entities out, including the one being embedded.
+    std::fs::write(
+        env.dir.path().join("fake.sh"),
+        r#"
+cat >/dev/null
+echo x >> calls
+"$1" embed disable ADR-1 >/dev/null || exit 1
+"$1" embed disable ADR-2 >/dev/null || exit 1
+echo '[1, 0, 0.1]'
+"#,
+    )
+    .unwrap();
+    assert_eq!(env.json(&["embed", "sync"])["embedded"], 0);
+    assert_eq!(calls(&env), 1);
+    let conn = rusqlite::Connection::open(env.db()).unwrap();
+    let count = conn.query_row("SELECT COUNT(*) FROM vectors", [], |r| r.get::<_, i64>(0));
+    assert_eq!(count.unwrap(), 0);
+}
