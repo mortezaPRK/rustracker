@@ -57,6 +57,9 @@ pub fn index(tx: &Transaction, entity: &Entity) -> Result<()> {
         .values()
         .map(|v| v.as_str().map_or_else(|| v.to_string(), String::from))
         .collect();
+    if !rows_are_mapped(tx, &entity.id)? {
+        remap(tx)?;
+    }
     tx.prepare_cached("INSERT OR IGNORE INTO fts_rows (id) VALUES (?1)")?
         .execute([&entity.id])?;
     let row: i64 = tx
@@ -87,6 +90,31 @@ pub fn index(tx: &Transaction, entity: &Entity) -> Result<()> {
         tx.prepare_cached("INSERT INTO chunks (entity_id, hash, text) VALUES (?1, ?2, ?3)")?
             .execute([&entity.id, &hash, text])?;
     }
+    Ok(())
+}
+
+/// An older `rt` sharing the database writes `fts` without `fts_rows`. Its rows end up last, so
+/// checking the last row and the one about to be replaced is enough to notice.
+fn rows_are_mapped(tx: &Transaction, id: &str) -> Result<bool> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT NOT EXISTS (
+                 SELECT 1 FROM (SELECT rowid AS row, id FROM fts ORDER BY rowid DESC LIMIT 1) AS last
+                 WHERE NOT EXISTS
+                     (SELECT 1 FROM fts_rows r WHERE r.row = last.row AND r.id = last.id))
+             AND NOT EXISTS (
+                 SELECT 1 FROM fts_rows r JOIN fts ON fts.rowid = r.row
+                 WHERE r.id = ?1 AND fts.id <> r.id)",
+        )?
+        .query_row([id], |row| row.get(0))?)
+}
+
+fn remap(tx: &Transaction) -> Result<()> {
+    tx.execute_batch(
+        "DELETE FROM fts_rows;
+         DELETE FROM fts WHERE rowid NOT IN (SELECT MAX(rowid) FROM fts GROUP BY id);
+         INSERT INTO fts_rows (row, id) SELECT rowid, id FROM fts;",
+    )?;
     Ok(())
 }
 

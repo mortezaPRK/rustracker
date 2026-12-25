@@ -278,3 +278,37 @@ echo '[1, 0, 0.1]'
     let count = conn.query_row("SELECT COUNT(*) FROM vectors", [], |r| r.get::<_, i64>(0));
     assert_eq!(count.unwrap(), 0);
 }
+
+/// What a release without `fts_rows` does to the index when it saves an entity.
+fn save_as_an_older_release(env: &Env, id: &str, body: &str) {
+    let conn = rusqlite::Connection::open(env.db()).unwrap();
+    conn.execute("DELETE FROM fts WHERE id = ?1", [id]).unwrap();
+    conn.execute(
+        "INSERT INTO fts (id, title, body, fields) VALUES (?1, 'old', ?2, '')",
+        [id, body],
+    )
+    .unwrap();
+}
+
+#[test]
+fn writes_by_an_older_release_do_not_cost_others_their_index() {
+    let env = seed();
+    // A new entity, which takes the row the next one would get.
+    save_as_an_older_release(&env, "T-1", "banana");
+    add(&env, "ADR-3", "adr", "Fruit", "cherry", json!({}));
+    assert_eq!(ids(&env, &["banana", "--mode", "fts"]), ["T-1"]);
+
+    // An entity that moved to another row.
+    save_as_an_older_release(&env, "ADR-1", "mango");
+    env.append("T-1", Payload::EmbedSet { embed: true });
+    env.append(
+        "ADR-1",
+        Payload::BodyUpdated {
+            body: "kiwi".into(),
+        },
+    );
+    assert_eq!(ids(&env, &["kiwi", "--mode", "fts"]), ["ADR-1"]);
+    assert_eq!(ids(&env, &["mango", "--mode", "fts"]), [""; 0]);
+    assert_eq!(ids(&env, &["cherry", "--mode", "fts"]), ["ADR-3"]);
+    assert_eq!(ids(&env, &["dog", "--mode", "fts"]), ["ADR-2"]);
+}
