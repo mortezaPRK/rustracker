@@ -141,7 +141,7 @@ Entities of a type without a workflow have no state. A guard is only satisfied b
 linking entity's current workflow defines.
 
 ## Search
-FTS5 over title, body, fields. Vectors are opt-in per type (`embed: true`) or per entity (`embed_set`).
+FTS5 over title, body, fields, comments. Vectors are opt-in per type (`embed: true`) or per entity (`embed_set`).
 Store vectors as BLOBs in SQLite and do brute-force cosine similarity in Rust (no extension needed at this
 scale). Chunk bodies; key by content hash + model so `embed sync` is incremental. `embed sync` is the only
 write-side step that calls the provider; normal writes never touch the network. Hybrid = reciprocal rank

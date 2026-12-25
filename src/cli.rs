@@ -49,7 +49,7 @@ pub enum Command {
     Refs(IdArgs),
     /// Comment on an entity
     Comment(CommentArgs),
-    /// Search titles, bodies and fields
+    /// Search titles, bodies, fields and comments
     Search(SearchArgs),
     /// Manage embeddings
     Embed {

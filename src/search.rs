@@ -6,19 +6,19 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::cli::{IdArgs, SearchArgs, SearchMode};
 use crate::config::{Config, Embeddings};
-use crate::event::{Entity, Payload};
+use crate::event::{Comment, Entity, Payload};
 use crate::{Ctx, db, emit, schema};
 
 /// Search tables, created on every open (use `IF NOT EXISTS`).
 /// `vectors` is keyed by content rather than entity, so it survives `rt rebuild` and only
 /// changed chunks have to be embedded again.
 pub const SCHEMA: &str = "
-CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(id UNINDEXED, title, body, fields);
+CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(id UNINDEXED, title, body, fields, comments);
 CREATE TABLE IF NOT EXISTS chunks (entity_id TEXT NOT NULL, hash TEXT NOT NULL, text TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS chunks_entity ON chunks(entity_id);
 CREATE INDEX IF NOT EXISTS chunks_hash ON chunks(hash);
@@ -30,18 +30,48 @@ CREATE TABLE IF NOT EXISTS vectors (
 );
 ";
 
-/// `fts` can only find a row quickly by rowid, so `fts_rows` remembers each entity's.
-/// Databases that predate it get it filled from the existing index.
+/// Upgrade older search tables: add `fts_rows` when missing, and recreate `fts` when it
+/// predates the `comments` column.
 pub fn migrate(conn: &mut Connection) -> Result<()> {
-    let sql = "SELECT 1 FROM sqlite_master WHERE name = 'fts_rows'";
-    if conn.prepare(sql)?.exists([])? {
+    let has_fts_rows = |c: &Connection| -> Result<bool> {
+        Ok(
+            c.prepare("SELECT 1 FROM sqlite_master WHERE name = 'fts_rows'")?
+                .exists([])?,
+        )
+    };
+    let has_comments = |c: &Connection| -> Result<bool> {
+        Ok(
+            c.prepare("SELECT 1 FROM pragma_table_info('fts') WHERE name = 'comments'")?
+                .exists([])?,
+        )
+    };
+    if has_fts_rows(conn)? && has_comments(conn)? {
         return Ok(());
     }
     let tx = conn.transaction()?;
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS fts_rows (row INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE);
-         INSERT OR IGNORE INTO fts_rows (row, id) SELECT rowid, id FROM fts;",
-    )?;
+    if !has_comments(&tx)? {
+        tx.execute_batch(
+            "DROP TABLE fts;
+             CREATE VIRTUAL TABLE fts USING fts5(id UNINDEXED, title, body, fields, comments);
+             CREATE TABLE IF NOT EXISTS fts_rows (row INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE);
+             DELETE FROM fts_rows;",
+        )?;
+        let mut stmt = tx.prepare("SELECT id, title, body, fields, comments FROM entities")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let title: String = row.get(1)?;
+            let body: String = row.get(2)?;
+            let fields: Map<String, Value> = serde_json::from_str(&row.get::<_, String>(3)?)?;
+            let comments: Vec<Comment> = serde_json::from_str(&row.get::<_, String>(4)?)?;
+            index_fts(&tx, &id, &title, &body, &fields, &comments)?;
+        }
+    } else if !has_fts_rows(&tx)? {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS fts_rows (row INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE);
+             INSERT OR IGNORE INTO fts_rows (row, id) SELECT rowid, id FROM fts;",
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -59,29 +89,50 @@ fn scalar_texts(value: &Value, out: &mut Vec<String>) {
     }
 }
 
-/// Called after every change to an entity, in the same transaction.
-pub fn index(tx: &Transaction, entity: &Entity) -> Result<()> {
+fn index_fts(
+    tx: &Transaction,
+    id: &str,
+    title: &str,
+    body: &str,
+    entity_fields: &Map<String, Value>,
+    entity_comments: &[Comment],
+) -> Result<()> {
     let mut fields = Vec::new();
-    for value in entity.fields.values() {
+    for value in entity_fields.values() {
         scalar_texts(value, &mut fields);
     }
+    let comments: Vec<&str> = entity_comments.iter().map(|c| c.text.as_str()).collect();
     tx.prepare_cached("INSERT OR IGNORE INTO fts_rows (id) VALUES (?1)")?
-        .execute([&entity.id])?;
+        .execute([id])?;
     let row: i64 = tx
         .prepare_cached("SELECT row FROM fts_rows WHERE id = ?1")?
-        .query_row([&entity.id], |row| row.get(0))?;
+        .query_row([id], |row| row.get(0))?;
     tx.prepare_cached("DELETE FROM fts WHERE rowid = ?1")?
         .execute([row])?;
     tx.prepare_cached(
-        "INSERT INTO fts (rowid, id, title, body, fields) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO fts (rowid, id, title, body, fields, comments) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?
     .execute(params![
         row,
-        entity.id,
-        entity.title,
-        entity.body,
-        fields.join("\n")
+        id,
+        title,
+        body,
+        fields.join("\n"),
+        comments.join("\n"),
     ])?;
+    Ok(())
+}
+
+/// Called after every change to an entity, in the same transaction.
+pub fn index(tx: &Transaction, entity: &Entity) -> Result<()> {
+    index_fts(
+        tx,
+        &entity.id,
+        &entity.title,
+        &entity.body,
+        &entity.fields,
+        &entity.comments,
+    )?;
 
     tx.prepare_cached("DELETE FROM chunks WHERE entity_id = ?1")?
         .execute([&entity.id])?;
