@@ -34,7 +34,9 @@ pub fn emit(json: bool, value: &impl Serialize, text: impl FnOnce() -> String) -
         text()
     };
     let mut stdout = std::io::stdout().lock();
-    match writeln!(stdout, "{}", out.trim_end()).and_then(|()| stdout.flush()) {
+    // Only the final newline is redundant: a diff may end in meaningful whitespace.
+    let out = out.strip_suffix('\n').unwrap_or(&out);
+    match writeln!(stdout, "{out}").and_then(|()| stdout.flush()) {
         // The reader has seen enough (`rt list | head`).
         Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(e).context("cannot write the output"),
         _ => Ok(()),
