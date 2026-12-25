@@ -56,16 +56,12 @@ jobs:
     needs: prepare
     strategy:
       matrix:
-        include:
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-24.04-arm
-          - target: aarch64-apple-darwin
-            os: macos-latest
-          - target: x86_64-apple-darwin
-            os: macos-latest
-    runs-on: ${{ matrix.os }}
+        target:
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-musl
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       TARGET: ${{ matrix.target }}
@@ -75,17 +71,22 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup update stable && rustup default stable && rustup target add "$TARGET"
-      - name: Install musl tools
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Install cargo-zigbuild
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install cargo-zigbuild==0.25.1 ziglang==0.17.1
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
       - name: Set version
         run: |
           perl -0pi -e 's/^version = "[^"]*"/version = "$ENV{VERSION}"/m' Cargo.toml
           cargo update --workspace
-      - run: cargo build --release --locked --target "$TARGET"
+      - run: cargo zigbuild --release --locked --target "$TARGET"
       - name: Package
         run: |
-          test "$("target/$TARGET/release/rt" --version)" = "rt $VERSION"
+          # Only the host architecture can be run here.
+          if [ "$TARGET" = x86_64-unknown-linux-musl ]; then
+            test "$("target/$TARGET/release/rt" --version)" = "rt $VERSION"
+          fi
           tar -czf "rt-$TARGET.tar.gz" LICENSE -C "target/$TARGET/release" rt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
