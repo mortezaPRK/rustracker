@@ -539,7 +539,13 @@ fn main() -> Result<()> {
     let mut sizes = Vec::new();
     for arg in std::env::args().skip(1) {
         let (count, per_entry) = arg.split_once('x').context("expected ENTRIESxEVENTS")?;
-        sizes.push((count.parse()?, per_entry.parse()?));
+        let (count, per_entry): (usize, usize) = (count.parse()?, per_entry.parse()?);
+        // Entries 19 on are the first to include both kinds of document, which have the vectors.
+        ensure!(
+            count >= 19 && per_entry >= 1,
+            "{arg}: need at least 19 entries and 1 event per entry"
+        );
+        sizes.push((count, per_entry));
     }
     if sizes.is_empty() {
         sizes = SIZES.to_vec();
