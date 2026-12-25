@@ -413,3 +413,17 @@ fn diff_keeps_meaningful_whitespace() {
     let (a, b) = (body("x\n"), body("x\r\n"));
     assert!(diff(a, b).ends_with("-x\n+x\r\n"), "{:?}", diff(a, b));
 }
+
+#[test]
+fn vacuum_says_when_a_reader_keeps_the_space() {
+    let env = env();
+    seed(&env);
+    let reader = conn(&env);
+    reader
+        .execute_batch("BEGIN; SELECT * FROM events;")
+        .unwrap();
+    let mut rows = reader.prepare("SELECT seq FROM events").unwrap();
+    let mut rows = rows.query([]).unwrap();
+    rows.next().unwrap();
+    assert_eq!(env.json(&["compact", "--vacuum"])["vacuum_pending"], true);
+}
