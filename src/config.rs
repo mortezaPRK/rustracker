@@ -111,6 +111,13 @@ pub struct Field {
     pub values: Vec<String>,
     #[serde(default)]
     pub required: bool,
+    /// No two entities of the type may share a value. Implies an index.
+    // Skipped when false, so that schemas without it keep their hash.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unique: bool,
+    /// Speeds up filtering on the field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub index: bool,
     pub default: Option<Value>,
 }
 
@@ -367,6 +374,21 @@ fn validate_type(config: &Config, ty: &EntityType) -> Result<()> {
             (*inner == FieldType::Enum) != field.values.is_empty(),
             "fields.{name}: `values` is required for enum fields and only allowed there"
         );
+        if field.unique || field.index {
+            ensure!(
+                !matches!(field.ty, FieldType::List(_)),
+                "fields.{name}: list fields cannot be `unique` or `index`"
+            );
+            ensure!(
+                name.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+                "fields.{name}: indexed field names may only contain letters, digits, `_` and `-`"
+            );
+        }
+        ensure!(
+            !(field.unique && field.default.is_some()),
+            "fields.{name}: a `unique` field cannot have a `default`"
+        );
         if let Some(default) = &field.default {
             field
                 .check(default)
@@ -527,6 +549,16 @@ mod tests {
             "where: { archived: false }",
             "where: { x: 1 }",
             "unknown field `x`",
+        );
+        rejects(
+            "default: med",
+            "default: med, unique: true",
+            "cannot have a `default`",
+        );
+        rejects(
+            "type: list<string>",
+            "type: list<string>, index: true",
+            "list fields cannot be",
         );
         rejects(
             "default: med",

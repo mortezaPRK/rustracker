@@ -67,7 +67,7 @@ pub fn new(ctx: &mut Ctx, args: NewArgs) -> Result<()> {
     let tx = schema::write(&mut ctx.conn, &ctx.schema_hash)?;
     let id = db::next_id(&tx, &ctx.config.prefix_of(&args.type_name))?;
     let created = Payload::EntityCreated {
-        fields: fields::initial(&tx, ty, args.fields)?,
+        fields: fields::initial(&tx, &args.type_name, ty, args.fields)?,
         type_name: args.type_name,
         title: args.title,
         body: body.clone(),
@@ -220,11 +220,12 @@ pub fn list(ctx: &mut Ctx, args: ListArgs) -> Result<()> {
         })?);
     }
 
-    // `in_view` below checks every filter; these two only narrow what is read.
+    // `in_view` below checks every filter; these only narrow what is read.
     let type_name = views.iter().find_map(|v| v.type_name.as_deref());
     let state = views.iter().find_map(|v| v.state.as_deref());
+    let indexed = indexed_filters(config, type_name, &views);
     let mut found = Vec::new();
-    'entities: for entity in db::matching(&ctx.conn, type_name, state)? {
+    'entities: for entity in db::matching(&ctx.conn, type_name, state, &indexed)? {
         let kind = config.types.get(&entity.type_name).map(|t| t.kind);
         if args.kind.is_some() && args.kind != kind {
             continue;
@@ -246,6 +247,28 @@ pub fn list(ctx: &mut Ctx, args: ListArgs) -> Result<()> {
         }
     }
     emit(ctx.json, &value, || lines(&found, entity_line))
+}
+
+/// The filters an index can answer.
+fn indexed_filters<'a>(
+    config: &Config,
+    type_name: Option<&str>,
+    views: &[&'a View],
+) -> Vec<(&'a str, Value)> {
+    let Some(ty) = type_name.and_then(|name| config.types.get(name)) else {
+        return Vec::new();
+    };
+    views
+        .iter()
+        .flat_map(|view| &view.filters)
+        .filter_map(|(name, wanted)| {
+            let field = ty.fields.get(name).filter(|f| f.unique || f.index)?;
+            let value = field.parse(&to_text(wanted)).ok()?;
+            // Entities without a value match the default, which the index cannot find.
+            let default = field.default.as_ref().and_then(|d| field.check(d).ok());
+            (!value.is_null() && default.as_ref() != Some(&value)).then_some((name.as_str(), value))
+        })
+        .collect()
 }
 
 fn in_view(conn: &Connection, config: &Config, entity: &Entity, view: &View) -> Result<bool> {

@@ -39,6 +39,8 @@ pub fn sync(
         let mut lines = Vec::new();
         diff("", old_schema, &schema, &mut lines);
         lines.extend(incompatible(config, &db::all(conn)?));
+        // Checked again when indexing, but this one spares a prompt that could only fail.
+        db::check_duplicates(conn, config)?;
         let summary = format!(
             "config differs from the one applied to this database:\n{}",
             lines.join("\n")
@@ -74,6 +76,7 @@ pub fn sync(
             schema,
         },
     )?;
+    db::sync_indexes(&tx, config)?;
     tx.commit()?;
     Ok(hash)
 }
