@@ -394,3 +394,18 @@ fn compact_empty_database() {
         json!({ "folded_events": 0, "snapshots": 0, "removed_config_events": 0 })
     );
 }
+
+#[test]
+fn diff_keeps_meaningful_whitespace() {
+    let env = env();
+    env.append("T-1", created("ticket", "one"));
+    let body = |body: &str| env.append("T-1", Payload::BodyUpdated { body: body.into() });
+    let diff = |a: i64, b: i64| env.ok(&["diff", "T-1", &a.to_string(), &b.to_string()]);
+
+    let (a, b) = (body("hi\n"), body("hi  \n"));
+    assert!(diff(a, b).ends_with("-hi\n+hi  \n"), "{:?}", diff(a, b));
+    let (a, b) = (body("old\n\n"), body("new\n\n"));
+    assert!(diff(a, b).ends_with("-old\n+new\n \n"), "{:?}", diff(a, b));
+    let (a, b) = (body("x\n"), body("x\r\n"));
+    assert!(diff(a, b).ends_with("-x\n+x\r\n"), "{:?}", diff(a, b));
+}
