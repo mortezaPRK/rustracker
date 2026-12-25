@@ -188,7 +188,9 @@ fn snapshot_replays_to_the_same_state() {
         .unwrap();
     db::insert_event(&tx, Some(last.seq), &last).unwrap();
     tx.commit().unwrap();
-    db::rebuild(&mut conn).unwrap();
+    let tx = conn.transaction().unwrap();
+    db::rebuild(&tx).unwrap();
+    tx.commit().unwrap();
     assert_eq!(db::all(&conn).unwrap(), before);
 }
 

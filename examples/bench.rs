@@ -257,7 +257,9 @@ fn seed(path: &Path, config: &Config, count: usize, per_entry: usize) -> Result<
         }
     }
     tx.commit()?;
-    db::rebuild(&mut conn)?;
+    let tx = conn.transaction()?;
+    db::rebuild(&tx)?;
+    tx.commit()?;
     Ok(())
 }
 
