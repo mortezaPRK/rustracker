@@ -3,8 +3,8 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -295,12 +295,21 @@ pub fn embed_sync(ctx: &mut Ctx) -> Result<()> {
             [stored, hash],
         )?;
     }
+    let stored_size: Option<usize> = tx
+        .query_row(
+            "SELECT length(vector) / 4 FROM vectors WHERE model = ?1 LIMIT 1",
+            [&model],
+            |row| row.get::<_, u32>(0).map(|size| size as usize),
+        )
+        .optional()?;
     tx.commit()?;
 
     // No transaction is held while the provider runs, and each vector is kept if a later one fails.
     // An entity may be edited or opted out meanwhile, so each chunk is checked again before it is
     // sent and before its vector is stored.
     let mut embedded = 0;
+    let mut size = stored_size;
+    let mut inserted = Vec::new();
     for (hash, text) in &missing {
         let tx = schema::write(&mut ctx.conn, &ctx.schema.hash)?;
         let wanted = is_wanted(&tx, &ctx.config, hash)?;
@@ -308,10 +317,25 @@ pub fn embed_sync(ctx: &mut Ctx) -> Result<()> {
         if !wanted {
             continue;
         }
-        let blob: Vec<u8> = embed(provider, text)?
-            .iter()
-            .flat_map(|x| x.to_le_bytes())
-            .collect();
+        let vector = embed(provider, text)?;
+        let expected = *size.get_or_insert(vector.len());
+        if vector.len() != expected {
+            // Without older vectors there is no telling which size is right, so keep none.
+            if stored_size.is_none() {
+                for hash in inserted {
+                    ctx.conn.execute(
+                        "DELETE FROM vectors WHERE model = ?1 AND hash = ?2",
+                        [&model, hash],
+                    )?;
+                }
+            }
+            bail!(
+                "the embedding provider returned {} dimensions instead of {expected}; if the \
+                 model changed, change `embeddings.model` and run `rt embed sync`",
+                vector.len()
+            );
+        }
+        let blob: Vec<u8> = vector.iter().flat_map(|x| x.to_le_bytes()).collect();
         let tx = schema::write(&mut ctx.conn, &ctx.schema.hash)?;
         if is_wanted(&tx, &ctx.config, hash)? {
             tx.execute(
@@ -319,6 +343,7 @@ pub fn embed_sync(ctx: &mut Ctx) -> Result<()> {
                 params![model, hash, blob],
             )?;
             embedded += 1;
+            inserted.push(hash);
         }
         tx.commit()?;
     }
