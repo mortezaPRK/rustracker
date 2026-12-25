@@ -19,6 +19,7 @@ fn created(title: &str) -> Payload {
         fields: map(json!({ "priority": "med", "tags": [] })),
         body: String::new(),
         state: Some("ready/needs_decision".into()),
+        created_at: None,
     }
 }
 
@@ -322,6 +323,7 @@ fn removed_types_and_states_are_reported() {
             fields: Map::new(),
             body: String::new(),
             state: state.map(String::from),
+            created_at: None,
         };
         env.append(id, payload);
     }

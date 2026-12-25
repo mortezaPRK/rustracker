@@ -760,3 +760,115 @@ fn inline_refs_to_ids_with_spaces() {
         json!([{ "rel": "relates_to", "dst": "My ID-1" }])
     );
 }
+
+#[test]
+fn new_with_created_at_preserves_original_instant() {
+    let env = Env::new();
+    let current = env.json(&["new", "ticket", "--title", "Current"]);
+    let imported = env.json(&[
+        "new",
+        "ticket",
+        "--title",
+        "Imported",
+        "--created-at",
+        "2026-01-15T10:30:00Z",
+    ]);
+    let offset = env.json(&[
+        "new",
+        "rfc",
+        "--title",
+        "Offset",
+        "--created-at",
+        "2026-01-15T11:30:00+02:00",
+    ]);
+
+    assert_eq!(imported["id"], "T-2");
+    assert_eq!(imported["version"], 3);
+    assert_eq!(imported["created_at"], "2026-01-15T10:30:00.000Z");
+    assert_eq!(offset["created_at"], "2026-01-15T09:30:00.000Z");
+
+    // Text and JSON output show the supplied instant.
+    let text = env.ok(&["get", "T-2"]);
+    assert!(
+        text.contains("created: 2026-01-15T10:30:00.000Z\n"),
+        "{text}"
+    );
+    assert_eq!(
+        env.json(&["get", "T-2"])["created_at"],
+        "2026-01-15T10:30:00.000Z"
+    );
+
+    // `list` orders by `created_at`, so the older imported entities come first.
+    assert_eq!(ids(&env.json(&["list"])), ["RFC-1", "T-2", "T-1"]);
+
+    // Event timestamps stay at the actual recording time and preserve event ordering.
+    let log = env.json(&["log"]);
+    let events = log.as_array().unwrap();
+    let t1_ev = events.iter().find(|e| e["entity_id"] == "T-1").unwrap();
+    let t2_ev = events.iter().find(|e| e["entity_id"] == "T-2").unwrap();
+    assert_eq!(current["created_at"], t1_ev["ts"]);
+    assert!(t1_ev["payload"].get("created_at").is_none());
+    assert_eq!(t2_ev["seq"], 3);
+    assert_ne!(t2_ev["ts"], "2026-01-15T10:30:00.000Z");
+    assert!(t2_ev["ts"].as_str().unwrap() >= t1_ev["ts"].as_str().unwrap());
+    assert_eq!(t2_ev["payload"]["created_at"], "2026-01-15T10:30:00.000Z");
+
+    // Edits, rebuild, and compaction preserve `created_at` and version semantics.
+    env.ok(&["comment", "T-2", "imported from old tracker"]);
+    assert_eq!(env.json(&["get", "T-2"])["version"], 5);
+    assert_eq!(
+        env.json(&["get", "T-2"])["created_at"],
+        "2026-01-15T10:30:00.000Z"
+    );
+
+    for cmd in [&["rebuild"][..], &["compact"], &["rebuild"]] {
+        env.ok(cmd);
+        assert_eq!(
+            env.json(&["get", "T-2"])["created_at"],
+            "2026-01-15T10:30:00.000Z"
+        );
+        assert_eq!(env.json(&["get", "T-2"])["version"], 5);
+        assert_eq!(
+            env.json(&["get", "RFC-1"])["created_at"],
+            "2026-01-15T09:30:00.000Z"
+        );
+        assert_eq!(
+            env.json(&["get", "T-1"])["created_at"],
+            current["created_at"]
+        );
+    }
+}
+
+#[test]
+fn new_rejects_invalid_created_at_without_creating_a_record() {
+    let env = Env::new();
+    env.ok(&["log"]);
+
+    for bad in [
+        "yesterday",
+        "2026-01-15",
+        "2026-01-15T10:30:00",
+        "2026-02-30T10:30:00Z",
+        "",
+    ] {
+        let err = env.fail(&["new", "ticket", "--title", "Bad", "--created-at", bad]);
+        assert!(err.contains("--created-at"), "{bad:?}: {err}");
+        let json_err: Value = serde_json::from_str(&env.fail(&[
+            "new",
+            "ticket",
+            "--title",
+            "Bad",
+            "--created-at",
+            bad,
+            "--json",
+        ]))
+        .unwrap();
+        assert!(
+            json_err["error"].as_str().unwrap().contains("--created-at"),
+            "{bad:?}: {json_err}"
+        );
+    }
+
+    assert_eq!(env.json(&["list"]), json!([]));
+    assert_eq!(env.json(&["log"]).as_array().unwrap().len(), 1);
+}

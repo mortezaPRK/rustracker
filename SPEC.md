@@ -122,7 +122,7 @@ entity that stores it: the source, or for a symmetric relation the end that was 
 
 ## Commands
 - `rt init` - write the example global config if absent.
-- `rt new <type> --title T [--field k=v]... [--body S | --body-file P]` (`-` reads stdin)
+- `rt new <type> --title T [--field k=v]... [--body S | --body-file P] [--created-at TIME]` (`-` reads stdin)
 - `rt get <id> [--context N]` - entity with fields, body, links, comments; N hops of linked entities.
 - `rt list [--type X] [--kind tracker|doc] [--state S] [--where k=v]... [--view V]`
   `--state ready` matches all `ready/*`.

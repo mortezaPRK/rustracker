@@ -74,6 +74,7 @@ pub fn new(ctx: &mut Ctx, args: NewArgs) -> Result<()> {
         title: args.title,
         body: body.clone(),
         state: workflow.map(|w| w.initial.clone()),
+        created_at: args.created_at,
     };
     db::append(&tx, &ctx.actor, Some(&id), created)?;
     link_inline_refs(&tx, &ctx.config, &ctx.actor, &id, &body)?;
