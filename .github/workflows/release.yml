@@ -78,16 +78,28 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/zig"
           "$RUNNER_TEMP/zig/bin/pip" install cargo-zigbuild==0.25.1 ziglang==0.17.1
           echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+      - name: Install musl tools
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Set version
         run: |
           perl -0pi -e 's/^version = "[^"]*"/version = "$ENV{VERSION}"/m' Cargo.toml
           cargo update --workspace
-      - run: cargo zigbuild --release --locked --target "$TARGET"
+      - name: Build
+        run: |
+          # Linking with zig loses PIE, so the host target is built natively.
+          if [ "$TARGET" = x86_64-unknown-linux-musl ]; then
+            cargo build --release --locked --target "$TARGET"
+          else
+            cargo zigbuild --release --locked --target "$TARGET"
+          fi
       - name: Package
         run: |
           # Only the host architecture can be run here.
           if [ "$TARGET" = x86_64-unknown-linux-musl ]; then
             test "$("target/$TARGET/release/rt" --version)" = "rt $VERSION"
+            # A position independent executable, so that ASLR applies to it.
+            readelf -h "target/$TARGET/release/rt" | grep -q 'Type: *DYN'
           fi
           if [[ "$TARGET" == *-apple-darwin ]]; then
             python3 - "target/$TARGET/release/rt" "$MACOSX_DEPLOYMENT_TARGET" <<'EOF'
