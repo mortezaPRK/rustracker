@@ -85,7 +85,11 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Diff(args) => history::diff(ctx, args),
         Command::Compact(args) => history::compact(ctx, args),
         Command::Rebuild => {
-            let (events, entities) = db::rebuild(&mut ctx.conn)?;
+            let tx = schema::write(&mut ctx.conn, &ctx.schema_hash)?;
+            let (events, entities) = db::rebuild(&tx)?;
+            // The tables may have been recreated without their field indexes.
+            db::sync_indexes(&tx, &ctx.config)?;
+            tx.commit()?;
             let value = serde_json::json!({ "events": events, "entities": entities });
             emit(json, &value, || {
                 format!("rebuilt {entities} entities from {events} events")

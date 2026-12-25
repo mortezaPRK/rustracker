@@ -150,3 +150,17 @@ fn duplicates_are_found_the_way_the_index_compares() {
     let err = env.fail(&["list", "--yes"]);
     assert!(err.contains("in RFC-1, RFC-2"), "{err}");
 }
+
+#[test]
+fn rebuild_restores_field_indexes() {
+    let env = Env::new();
+    env.edit_config(AREA, UNIQUE_AREA);
+    env.edit_config("default: med", "default: med, index: true");
+    env.ok(&["list", "--yes"]);
+    env.ok(&rfc("a", "area=cli"));
+
+    let conn = db::open(&env.db()).unwrap();
+    conn.execute_batch("DROP TABLE entities;").unwrap();
+    env.ok(&["rebuild"]);
+    assert_eq!(indexes(&env), ["rfc.area", "ticket.priority"]);
+}

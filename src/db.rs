@@ -414,16 +414,14 @@ fn save(tx: &Transaction, e: &Entity) -> Result<()> {
 }
 
 /// Recreate the read tables from events. Returns the number of events and entities.
-pub fn rebuild(conn: &mut Connection) -> Result<(usize, usize)> {
-    let tx = conn.transaction()?;
+pub fn rebuild(tx: &Transaction) -> Result<(usize, usize)> {
     tx.execute_batch("DELETE FROM entities; DELETE FROM links;")?;
-    search::clear(&tx)?;
-    let events = events(&tx, None)?;
+    search::clear(tx)?;
+    let events = events(tx, None)?;
     let entities = fold(&events)?;
     for entity in entities.values() {
-        save(&tx, entity)?;
+        save(tx, entity)?;
     }
-    tx.commit()?;
     Ok((events.len(), entities.len()))
 }
 
