@@ -323,3 +323,18 @@ fn vectors_of_different_sizes_are_never_kept() {
     fake_provider(&env, "[sh, fake.sh]");
     assert_eq!(env.json(&["embed", "sync"])["embedded"], 2);
 }
+
+#[test]
+fn list_fields_are_indexed_as_their_items() {
+    let env = Env::new();
+    add(
+        &env,
+        "T-1",
+        "ticket",
+        "t",
+        "",
+        json!({ "tags": ["one\ntwo"] }),
+    );
+    assert_eq!(ids(&env, &["two", "--mode", "fts"]), ["T-1"]);
+    assert_eq!(ids(&env, &["ntwo", "--mode", "fts"]), [""; 0]);
+}

@@ -50,13 +50,21 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
 const CHUNK: usize = 1500;
 const TIMEOUT: Duration = Duration::from_secs(60);
 
+/// A list's items as they are, not as JSON with its escapes.
+fn scalar_texts(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Array(items) => items.iter().for_each(|item| scalar_texts(item, out)),
+        Value::String(text) => out.push(text.clone()),
+        other => out.push(other.to_string()),
+    }
+}
+
 /// Called after every change to an entity, in the same transaction.
 pub fn index(tx: &Transaction, entity: &Entity) -> Result<()> {
-    let fields: Vec<String> = entity
-        .fields
-        .values()
-        .map(|v| v.as_str().map_or_else(|| v.to_string(), String::from))
-        .collect();
+    let mut fields = Vec::new();
+    for value in entity.fields.values() {
+        scalar_texts(value, &mut fields);
+    }
     tx.prepare_cached("INSERT OR IGNORE INTO fts_rows (id) VALUES (?1)")?
         .execute([&entity.id])?;
     let row: i64 = tx
