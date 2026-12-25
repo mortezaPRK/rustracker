@@ -341,3 +341,28 @@ fn switching_models_keeps_the_other_models_vectors() {
     fake_provider(&env, "[sh, fake.sh]");
     assert_eq!(env.json(&["embed", "sync"])["embedded"], 0);
 }
+
+/// Returns two numbers for the body about a cat, three for the others.
+const UNEVEN: &str = r#"
+case "$(cat)" in *cat*) echo '[1, 0]' ;; *) echo '[0, 1, 0]' ;; esac
+"#;
+
+#[test]
+fn vectors_of_different_sizes_are_never_kept() {
+    let env = seed();
+    fake_provider(&env, "[sh, fake.sh]");
+    std::fs::write(env.dir.path().join("fake.sh"), UNEVEN).unwrap();
+    let err = env.fail(&["embed", "sync"]);
+    assert!(err.contains("dimensions instead of"), "{err}");
+    fake_provider(&env, "[sh, fake.sh]");
+    assert_eq!(env.json(&["embed", "sync"])["embedded"], 2);
+
+    // A cache mixed by an older release is computed again.
+    let conn = rusqlite::Connection::open(env.db()).unwrap();
+    conn.execute_batch(
+        "UPDATE vectors SET vector = zeroblob(8) WHERE rowid = (SELECT MIN(rowid) FROM vectors)",
+    )
+    .unwrap();
+    assert_eq!(env.json(&["embed", "sync"])["embedded"], 2);
+    assert_eq!(ids(&env, &["feline", "--mode", "vec"]), ["ADR-1", "ADR-2"]);
+}
