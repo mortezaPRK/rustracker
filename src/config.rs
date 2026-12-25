@@ -402,11 +402,6 @@ fn validate_type(config: &Config, ty: &EntityType) -> Result<()> {
                 !matches!(field.ty, FieldType::List(_)),
                 "fields.{name}: list fields cannot be `unique` or `index`"
             );
-            ensure!(
-                name.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
-                "fields.{name}: indexed field names may only contain letters, digits, `_` and `-`"
-            );
         }
         ensure!(
             !(field.unique && field.default.is_some()),

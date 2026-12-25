@@ -267,9 +267,9 @@ fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
-/// The config only allows names that are safe here for indexed fields.
+/// The JSON path of a field as an SQL literal. The label is escaped as in the stored JSON.
 fn field_path(name: &str) -> String {
-    format!("'$.\"{name}\"'")
+    quote(&format!("$.{}", Value::from(name)))
 }
 
 /// The two indexed expressions. The kind keeps apart values that `json_extract` alone would
@@ -417,7 +417,9 @@ fn field_objects(config: &Config) -> Vec<FieldObject> {
             continue;
         }
         let (new_kind, new_value) = column_exprs("NEW.fields", name);
-        let message = quote(&format!("field `{name}` of `{type_name}` must be unique"));
+        // An SQL literal cannot hold a NUL.
+        let message = format!("field `{name}` of `{type_name}` must be unique");
+        let message = quote(&message.replace('\0', "\\0"));
         for event in ["INSERT", "UPDATE"] {
             let trigger = format!("unique:{i}:{}", event.to_lowercase());
             out.push(FieldObject {
