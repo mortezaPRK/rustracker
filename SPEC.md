@@ -155,5 +155,5 @@ ID counters must survive.
 
 ## Engineering
 Rust stable, edition 2024. `rusqlite` (bundled), `clap` derive, `serde`. Errors are clear and actionable.
-CI: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` on Linux and macOS.
+CI: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` on Linux only (not macOS).
 Tests are mostly CLI integration tests against temp dirs; no network in tests.
