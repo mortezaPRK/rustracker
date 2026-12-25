@@ -394,11 +394,17 @@ fn request(endpoint: &str, model: &str, api_key_env: Option<&str>, text: &str) -
     if let Some(key) = api_key_env.and_then(|name| std::env::var(name).ok()) {
         request = request.header("Authorization", format!("Bearer {key}"));
     }
-    let mut reply: Value = request
+    let reply = request
         .send_json(json!({ "model": model, "input": text }))?
         .body_mut()
         .read_json()?;
-    serde_json::from_value(reply["data"][0]["embedding"].take())
+    embedding(reply)
+}
+
+fn embedding(mut reply: Value) -> Result<Vec<f32>> {
+    // Indexing `reply` mutably would panic on a reply of another shape.
+    let found = reply.pointer_mut("/data/0/embedding").map(Value::take);
+    serde_json::from_value(found.unwrap_or_default())
         .context("no `data[0].embedding` in the response")
 }
 
@@ -444,6 +450,24 @@ fn split(body: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unexpected_replies_are_errors() {
+        assert_eq!(
+            embedding(json!({ "data": [{ "embedding": [1.0] }] })).unwrap(),
+            [1.0]
+        );
+        for reply in [
+            json!({ "data": [] }),
+            json!({}),
+            json!({ "data": {} }),
+            json!([1]),
+            json!("no"),
+        ] {
+            let err = embedding(reply).unwrap_err().to_string();
+            assert!(err.contains("data[0].embedding"), "{err}");
+        }
+    }
 
     #[test]
     fn split_keeps_paragraphs_and_characters_whole() {
