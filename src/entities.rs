@@ -4,7 +4,7 @@ mod workflow;
 use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -162,16 +162,18 @@ pub fn unlink(ctx: &mut Ctx, args: LinkArgs) -> Result<()> {
 }
 
 pub fn refs(ctx: &mut Ctx, args: IdArgs) -> Result<()> {
-    let entity = db::load(&ctx.conn, &args.id)?;
-    let refs = refs_of(&ctx.conn, &ctx.config, &entity)?;
+    let tx = read(&mut ctx.conn)?;
+    let entity = db::load(&tx, &args.id)?;
+    let refs = refs_of(&tx, &ctx.config, &entity)?;
     emit(ctx.json, &refs, || lines(&refs, ref_line))
 }
 
 pub fn get(ctx: &mut Ctx, args: GetArgs) -> Result<()> {
+    let tx = read(&mut ctx.conn)?;
     let details = |id: &str| -> Result<Details> {
-        let mut entity = db::load(&ctx.conn, id)?;
+        let mut entity = db::load(&tx, id)?;
         ctx.config.hide_stale_state(&mut entity);
-        let refs = refs_of(&ctx.conn, &ctx.config, &entity)?;
+        let refs = refs_of(&tx, &ctx.config, &entity)?;
         Ok(Details { entity, refs })
     };
     let mut found = vec![details(&args.id)?];
@@ -227,15 +229,16 @@ pub fn list(ctx: &mut Ctx, args: ListArgs) -> Result<()> {
     let type_name = views.iter().find_map(|v| v.type_name.as_deref());
     let state = views.iter().find_map(|v| v.state.as_deref());
     let indexed = indexed_filters(config, type_name, &views);
+    let tx = read(&mut ctx.conn)?;
     let mut found = Vec::new();
-    'entities: for mut entity in db::matching(&ctx.conn, type_name, state, &indexed)? {
+    'entities: for mut entity in db::matching(&tx, type_name, state, &indexed)? {
         config.hide_stale_state(&mut entity);
         let kind = config.types.get(&entity.type_name).map(|t| t.kind);
         if args.kind.is_some() && args.kind != kind {
             continue;
         }
         for view in &views {
-            if !in_view(&ctx.conn, config, &entity, view)? {
+            if !in_view(&tx, config, &entity, view)? {
                 continue 'entities;
             }
         }
@@ -251,6 +254,11 @@ pub fn list(ctx: &mut Ctx, args: ListArgs) -> Result<()> {
         }
     }
     emit(ctx.json, &value, || lines(&found, entity_line))
+}
+
+/// For commands that read more than once, so that all of it is from the same moment.
+fn read(conn: &mut Connection) -> Result<Transaction<'_>> {
+    Ok(conn.transaction_with_behavior(TransactionBehavior::Deferred)?)
 }
 
 /// The filters an index can answer.
