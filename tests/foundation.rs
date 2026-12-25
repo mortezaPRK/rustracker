@@ -346,3 +346,51 @@ fn embeddings_are_not_part_of_the_schema() {
     env.edit_config("model: nomic-embed-text", "model: other");
     env.ok(&["rebuild"]);
 }
+
+/// Writing past the file size limit fails like writing to a full disk.
+#[cfg(unix)]
+#[test]
+fn output_that_cannot_be_written_is_an_error() {
+    let env = Env::new();
+    env.append("T-1", created("one"));
+    let text = "x".repeat(200_000);
+    env.append("T-1", Payload::CommentAdded { text });
+    env.ok(&["list", "--yes"]);
+    // Room for SQLite's shared memory file, but not for the export.
+    let out = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "trap '' XFSZ; ulimit -f 128; \"$1\" log --json >export.json",
+            "sh",
+        ])
+        .arg(env!("CARGO_BIN_EXE_rt"))
+        .current_dir(env.dir.path())
+        .env("HOME", env.dir.path())
+        .env_remove("RUSTRACKER_CONFIG")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("cannot write the output"), "{err}");
+}
+
+#[test]
+fn a_closed_pipe_is_not_an_error() {
+    let env = Env::new();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_rt"))
+        .args(["log", "--json"])
+        .current_dir(env.dir.path())
+        .env("HOME", env.dir.path())
+        .env_remove("RUSTRACKER_CONFIG")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
