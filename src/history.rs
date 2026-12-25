@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail, ensure};
 use jiff::Timestamp;
+use rusqlite::TransactionBehavior;
 use serde_json::{Map, Value, json};
 use similar::TextDiff;
 use ulid::Ulid;
@@ -96,7 +97,21 @@ fn values(entity: &Entity) -> BTreeMap<String, Value> {
 
 pub fn diff(ctx: &mut Ctx, args: DiffArgs) -> Result<()> {
     let DiffArgs { id, seq1, seq2 } = args;
-    let events = db::events(&ctx.conn, Some(&id))?;
+    // Deferred, so that the latest seq and the events are from the same moment.
+    let tx = ctx
+        .conn
+        .transaction_with_behavior(TransactionBehavior::Deferred)?;
+    let latest: i64 = tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |row| {
+        row.get(0)
+    })?;
+    for seq in [seq1, seq2] {
+        ensure!(
+            seq <= latest,
+            "there is no seq {seq} yet; the latest is {latest}"
+        );
+    }
+    let events = db::events(&tx, Some(&id))?;
+    drop(tx);
     let old = state_at(&events, &id, seq1)?;
     let new = state_at(&events, &id, seq2)?;
     let mut text = vec![format!("{id} seq {seq1} -> {seq2}")];
