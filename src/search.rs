@@ -258,7 +258,7 @@ pub fn embed_sync(ctx: &mut Ctx) -> Result<()> {
         .context("no `embeddings` in the config")?;
     let model = model_key(provider);
 
-    let tx = schema::write(&mut ctx.conn, &ctx.schema_hash)?;
+    let tx = schema::write(&mut ctx.conn, &ctx.schema.hash)?;
     // Chunks that should have a vector; those that already do are removed below.
     let mut missing = BTreeMap::new();
     {
@@ -300,7 +300,7 @@ pub fn embed_sync(ctx: &mut Ctx) -> Result<()> {
     // sent and before its vector is stored.
     let mut embedded = 0;
     for (hash, text) in &missing {
-        let tx = schema::write(&mut ctx.conn, &ctx.schema_hash)?;
+        let tx = schema::write(&mut ctx.conn, &ctx.schema.hash)?;
         let wanted = is_wanted(&tx, &ctx.config, hash)?;
         tx.commit()?;
         if !wanted {
@@ -310,7 +310,7 @@ pub fn embed_sync(ctx: &mut Ctx) -> Result<()> {
             .iter()
             .flat_map(|x| x.to_le_bytes())
             .collect();
-        let tx = schema::write(&mut ctx.conn, &ctx.schema_hash)?;
+        let tx = schema::write(&mut ctx.conn, &ctx.schema.hash)?;
         if is_wanted(&tx, &ctx.config, hash)? {
             tx.execute(
                 "INSERT OR REPLACE INTO vectors (model, hash, vector) VALUES (?1, ?2, ?3)",

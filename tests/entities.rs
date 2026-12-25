@@ -664,3 +664,33 @@ fn guards_need_a_state_the_current_workflow_defines() {
         "{err}"
     );
 }
+
+#[test]
+fn a_stale_write_does_not_apply_a_config_change() {
+    let env = Env::new();
+    new(&env, "ticket", "one");
+    env.ok(&["comment", "T-1", "advance"]);
+    env.edit_config("default: med", "default: low");
+
+    for args in [["edit", "T-1", "--title=x"], ["move", "T-1", WORKABLE]] {
+        let args = [&args[..], &["--version", "2", "--yes", "--json"]].concat();
+        let err: Value = serde_json::from_str(&env.fail(&args)).unwrap();
+        assert_eq!(err["current_version"], 3);
+    }
+    let conn = db::open(&env.db()).unwrap();
+    assert_eq!(db::events(&conn, None).unwrap().len(), 3);
+
+    // A current version applies both, and only the result is printed.
+    let args = [
+        "edit",
+        "T-1",
+        "--title=x",
+        "--version",
+        "3",
+        "--yes",
+        "--json",
+    ];
+    let (success, _, err) = env.run(&args, "");
+    assert!(success && err.is_empty(), "{err}");
+    assert_eq!(db::events(&conn, None).unwrap().len(), 5);
+}
