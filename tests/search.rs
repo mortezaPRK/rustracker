@@ -143,15 +143,18 @@ fn compaction_and_rebuild_preserve_search_results() {
     env.ok(&["embed", "sync"]);
 
     let fts = || ids(&env, &["cat", "--mode", "fts"]);
+    let comment_fts = || ids(&env, &["reindexes", "--mode", "fts"]);
     let vectors = || ids(&env, &["feline", "--mode", "vec"]);
-    let expected = ["ADR-1", "ADR-2"];
-    assert_eq!(fts(), expected);
-    assert_eq!(vectors(), expected);
+    // ADR-1 has more indexed text because of its comment, so ADR-2 ranks first in FTS.
+    assert_eq!(fts(), ["ADR-2", "ADR-1"]);
+    assert_eq!(comment_fts(), ["ADR-1"]);
+    assert_eq!(vectors(), ["ADR-1", "ADR-2"]);
 
     env.ok(&["compact", "--vacuum"]);
     env.ok(&["rebuild"]);
-    assert_eq!(fts(), expected);
-    assert_eq!(vectors(), expected);
+    assert_eq!(fts(), ["ADR-2", "ADR-1"]);
+    assert_eq!(comment_fts(), ["ADR-1"]);
+    assert_eq!(vectors(), ["ADR-1", "ADR-2"]);
     assert_eq!(env.json(&["embed", "sync"])["embedded"], 0);
 }
 
@@ -338,4 +341,92 @@ fn list_fields_are_indexed_as_their_items() {
     );
     assert_eq!(ids(&env, &["two", "--mode", "fts"]), ["T-1"]);
     assert_eq!(ids(&env, &["ntwo", "--mode", "fts"]), [""; 0]);
+}
+
+#[test]
+fn full_text_search_covers_comments() {
+    let env = Env::new();
+    fake_provider(&env, "[sh, fake.sh]");
+    env.ok(&["new", "ticket", "--title", "Investigate retry behavior"]);
+    env.ok(&[
+        "new",
+        "adr",
+        "--title",
+        "Retry notes",
+        "--body",
+        "We keep a cat.",
+    ]);
+    env.ok(&["embed", "sync"]);
+    assert_eq!(calls(&env), 1);
+
+    env.ok(&["comment", "T-1", "Reproduced in build juniper742"]);
+    env.ok(&["comment", "T-1", "Confirmed again in juniper742"]);
+    env.ok(&["comment", "ADR-1", "See juniper742 for the dog incident"]);
+
+    // Term occurring only in a comment matches once even with multiple matching comments.
+    assert_eq!(
+        ids(&env, &["juniper742", "--mode", "fts", "--type", "ticket"]),
+        ["T-1"]
+    );
+    assert_eq!(
+        ids(&env, &["juniper742", "--mode", "fts", "--type", "adr"]),
+        ["ADR-1"]
+    );
+    let both = ids(&env, &["juniper742", "--mode", "fts"]);
+    assert_eq!(both.len(), 2);
+    assert!(both.contains(&"T-1".to_string()) && both.contains(&"ADR-1".to_string()));
+
+    // Multi-word queries can span title and comments, and result format is unchanged.
+    assert_eq!(
+        env.json(&[
+            "search",
+            "retry juniper742",
+            "--mode",
+            "fts",
+            "--type",
+            "ticket"
+        ]),
+        json!([{
+            "id": "T-1",
+            "type": "ticket",
+            "title": "Investigate retry behavior",
+            "state": "ready/needs_decision",
+        }])
+    );
+
+    // Comment text is not included in embeddings.
+    assert_eq!(env.json(&["embed", "sync"])["embedded"], 0);
+    assert_eq!(calls(&env), 1);
+}
+
+#[test]
+fn comments_are_searchable_after_rebuild_and_migration() {
+    let env = Env::new();
+    env.ok(&["new", "ticket", "--title", "Investigate retry behavior"]);
+    env.ok(&["comment", "T-1", "Reproduced in build juniper742"]);
+
+    // Simulate a database written before `fts` had a `comments` column.
+    let conn = rusqlite::Connection::open(env.db()).unwrap();
+    conn.execute_batch(
+        "DROP TABLE fts;
+         CREATE VIRTUAL TABLE fts USING fts5(id UNINDEXED, title, body, fields);
+         DELETE FROM fts_rows;
+         INSERT INTO fts (id, title, body, fields) VALUES ('T-1', 'Investigate retry behavior', '', '');
+         INSERT INTO fts_rows (row, id) SELECT rowid, id FROM fts;",
+    )
+    .unwrap();
+    drop(conn);
+
+    // Opening the database migrates `fts`, and `rebuild` also indexes comments.
+    assert_eq!(ids(&env, &["juniper742", "--mode", "fts"]), ["T-1"]);
+    env.ok(&["comment", "T-1", "Follow-up spruce901"]);
+    assert_eq!(ids(&env, &["spruce901", "--mode", "fts"]), ["T-1"]);
+
+    let conn = rusqlite::Connection::open(env.db()).unwrap();
+    conn.execute_batch("DELETE FROM fts; DELETE FROM fts_rows;")
+        .unwrap();
+    drop(conn);
+    env.ok(&["rebuild"]);
+    assert_eq!(ids(&env, &["juniper742", "--mode", "fts"]), ["T-1"]);
+    assert_eq!(ids(&env, &["spruce901", "--mode", "fts"]), ["T-1"]);
 }
