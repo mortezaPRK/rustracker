@@ -143,14 +143,19 @@ pub fn events(conn: &Connection, entity_id: Option<&str>) -> Result<Vec<Event>> 
     while let Some(row) = rows.next()? {
         let seq = row.get(0)?;
         let (kind, payload): (String, String) = (row.get(5)?, row.get(6)?);
+        let mut payload =
+            parse_payload(&kind, &payload).with_context(|| format!("cannot read event {seq}"))?;
+        // Snapshots written before entities had versions hold none.
+        if let Payload::Snapshot(entity) = &mut payload {
+            entity.version = seq;
+        }
         out.push(Event {
             seq,
             event_id: row.get(1)?,
             entity_id: row.get(2)?,
             actor: row.get(3)?,
             ts: row.get(4)?,
-            payload: parse_payload(&kind, &payload)
-                .with_context(|| format!("cannot read event {seq}"))?,
+            payload,
         });
     }
     Ok(out)

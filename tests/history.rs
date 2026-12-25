@@ -413,3 +413,20 @@ fn diff_keeps_meaningful_whitespace() {
     let (a, b) = (body("x\n"), body("x\r\n"));
     assert!(diff(a, b).ends_with("-x\n+x\r\n"), "{:?}", diff(a, b));
 }
+
+#[test]
+fn snapshots_without_a_version_report_their_seq() {
+    let env = env();
+    env.append("T-1", created("ticket", "one"));
+    env.append("T-1", comment("hi"));
+    compact(&env, &[]);
+    // As compacted by a release without versions.
+    conn(&env)
+        .execute_batch(
+            "UPDATE events SET payload = json_remove(payload, '$.version') WHERE kind = 'snapshot'",
+        )
+        .unwrap();
+
+    let log = env.json(&["log", "T-1"]);
+    assert_eq!(log[0]["payload"]["version"], log[0]["seq"]);
+}
