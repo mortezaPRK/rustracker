@@ -726,3 +726,21 @@ fn filters_match_values_stored_before_a_field_became_a_float() {
         );
     }
 }
+
+#[test]
+fn state_names_with_a_nul_are_matched_whole() {
+    let env = Env::new();
+    env.edit_config(
+        "initial: draft\n    states: { draft: {},",
+        "initial: \"queue\\0a/now\"\n    states: { \"queue\\0a\": { substates: [now] }, draft: {},",
+    );
+    new(&env, "rfc", "x");
+    let conn = db::open(&env.db()).unwrap();
+    let found = db::matching(&conn, None, Some("queue\0a"), &[]).unwrap();
+    assert_eq!(found.len(), 1);
+    assert!(
+        db::matching(&conn, None, Some("queue\0b"), &[])
+            .unwrap()
+            .is_empty()
+    );
+}
