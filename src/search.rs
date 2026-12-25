@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -273,6 +273,7 @@ pub fn embed_sync(ctx: &mut Ctx) -> Result<()> {
             }
         }
     }
+    let wanted: BTreeSet<String> = missing.keys().cloned().collect();
     let mut stale = Vec::new();
     let mut unchanged = 0;
     {
@@ -280,10 +281,11 @@ pub fn embed_sync(ctx: &mut Ctx) -> Result<()> {
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let (stored, hash): (String, String) = (row.get(0)?, row.get(1)?);
-            if stored == model && missing.remove(&hash).is_some() {
-                unchanged += 1;
-            } else {
+            // Other models keep theirs, to be used again if the config goes back to one.
+            if !wanted.contains(&hash) {
                 stale.push((stored, hash));
+            } else if stored == model && missing.remove(&hash).is_some() {
+                unchanged += 1;
             }
         }
     }
