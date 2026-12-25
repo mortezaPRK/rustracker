@@ -137,7 +137,8 @@ entity that stores it: the source, or for a symmetric relation the end that was 
 - `rt compact [--before <seq|date>] [--vacuum]`, `rt rebuild`
 
 Views: `can_transition_to` keeps only entities whose transition and guards would succeed now.
-Entities of a type without a workflow have no state.
+Entities of a type without a workflow have no state. A guard is only satisfied by a state that the
+linking entity's current workflow defines.
 
 ## Search
 FTS5 over title, body, fields. Vectors are opt-in per type (`embed: true`) or per entity (`embed_set`).

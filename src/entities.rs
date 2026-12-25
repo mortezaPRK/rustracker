@@ -24,6 +24,8 @@ struct Ref {
     id: String,
     title: String,
     state: Option<String>,
+    #[serde(skip)]
+    type_name: String,
 }
 
 #[derive(Serialize)]
@@ -75,7 +77,7 @@ pub fn new(ctx: &mut Ctx, args: NewArgs) -> Result<()> {
     };
     db::append(&tx, &ctx.actor, Some(&id), created)?;
     link_inline_refs(&tx, &ctx.config, &ctx.actor, &id, &body)?;
-    finish(tx, &id, ctx.json)
+    finish(tx, &ctx.config, &id, ctx.json)
 }
 
 pub fn edit(ctx: &mut Ctx, args: EditArgs) -> Result<()> {
@@ -108,7 +110,7 @@ pub fn edit(ctx: &mut Ctx, args: EditArgs) -> Result<()> {
         }
         link_inline_refs(&tx, &ctx.config, &ctx.actor, id, &body)?;
     }
-    finish(tx, id, ctx.json)
+    finish(tx, &ctx.config, id, ctx.json)
 }
 
 pub fn move_state(ctx: &mut Ctx, args: MoveArgs) -> Result<()> {
@@ -122,7 +124,7 @@ pub fn move_state(ctx: &mut Ctx, args: MoveArgs) -> Result<()> {
         to: args.state,
     };
     db::append(&tx, &ctx.actor, Some(&args.id), moved)?;
-    finish(tx, &args.id, ctx.json)
+    finish(tx, &ctx.config, &args.id, ctx.json)
 }
 
 pub fn comment(ctx: &mut Ctx, args: CommentArgs) -> Result<()> {
@@ -130,7 +132,7 @@ pub fn comment(ctx: &mut Ctx, args: CommentArgs) -> Result<()> {
     let tx = ctx.conn.transaction()?;
     let added = Payload::CommentAdded { text: args.text };
     db::append(&tx, &ctx.actor, Some(&args.id), added)?;
-    finish(tx, &args.id, ctx.json)
+    finish(tx, &ctx.config, &args.id, ctx.json)
 }
 
 pub fn link(ctx: &mut Ctx, args: LinkArgs) -> Result<()> {
@@ -167,7 +169,8 @@ pub fn refs(ctx: &mut Ctx, args: IdArgs) -> Result<()> {
 
 pub fn get(ctx: &mut Ctx, args: GetArgs) -> Result<()> {
     let details = |id: &str| -> Result<Details> {
-        let entity = db::load(&ctx.conn, id)?;
+        let mut entity = db::load(&ctx.conn, id)?;
+        ctx.config.hide_stale_state(&mut entity);
         let refs = refs_of(&ctx.conn, &ctx.config, &entity)?;
         Ok(Details { entity, refs })
     };
@@ -225,7 +228,8 @@ pub fn list(ctx: &mut Ctx, args: ListArgs) -> Result<()> {
     let state = views.iter().find_map(|v| v.state.as_deref());
     let indexed = indexed_filters(config, type_name, &views);
     let mut found = Vec::new();
-    'entities: for entity in db::matching(&ctx.conn, type_name, state, &indexed)? {
+    'entities: for mut entity in db::matching(&ctx.conn, type_name, state, &indexed)? {
+        config.hide_stale_state(&mut entity);
         let kind = config.types.get(&entity.type_name).map(|t| t.kind);
         if args.kind.is_some() && args.kind != kind {
             continue;
@@ -322,8 +326,9 @@ fn check_title(title: &str) -> Result<()> {
 }
 
 /// Commit, then print the entity.
-fn finish(tx: Transaction, id: &str, json: bool) -> Result<()> {
-    let entity = db::load(&tx, id)?;
+fn finish(tx: Transaction, config: &Config, id: &str, json: bool) -> Result<()> {
+    let mut entity = db::load(&tx, id)?;
+    config.hide_stale_state(&mut entity);
     tx.commit()?;
     emit(json, &entity, || entity_line(&entity))
 }
@@ -445,13 +450,15 @@ fn refs_of(conn: &Connection, config: &Config, entity: &Entity) -> Result<Vec<Re
         .collect();
     refs.into_iter()
         .map(|(rel, direction, id)| {
-            let other = db::load(conn, &id)?;
+            let mut other = db::load(conn, &id)?;
+            config.hide_stale_state(&mut other);
             Ok(Ref {
                 rel,
                 direction,
                 id,
                 title: other.title,
                 state: other.state,
+                type_name: other.type_name,
             })
         })
         .collect()

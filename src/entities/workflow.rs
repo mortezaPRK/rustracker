@@ -58,17 +58,29 @@ pub fn problem(
         for guard in &transition.guards {
             let rel = &guard.incoming_rel;
             for r in &refs {
-                let state = r.state.as_deref().unwrap_or("no state");
-                if r.rel == *rel
-                    && r.direction != "out"
-                    && !guard.must_be_in.iter().any(|p| state_matches(p, state))
-                {
-                    failures.push(format!(
-                        "guard `incoming_rel: {rel}` failed: {} must be in {}, but is in `{state}`",
-                        r.id,
-                        guard.must_be_in.join(" or ")
-                    ));
+                if r.rel != *rel || r.direction == "out" {
+                    continue;
                 }
+                // A state the current workflow does not define satisfies nothing.
+                let valid = r
+                    .state
+                    .as_deref()
+                    .filter(|s| config.has_state(&r.type_name, s));
+                if valid.is_some_and(|s| guard.must_be_in.iter().any(|p| state_matches(p, s))) {
+                    continue;
+                }
+                let is = match (&r.state, valid) {
+                    (Some(state), Some(_)) => format!("is in `{state}`"),
+                    (Some(state), None) => {
+                        format!("is in `{state}`, which its workflow does not define")
+                    }
+                    (None, _) => "has no state".to_string(),
+                };
+                failures.push(format!(
+                    "guard `incoming_rel: {rel}` failed: {} must be in {}, but {is}",
+                    r.id,
+                    guard.must_be_in.join(" or ")
+                ));
             }
         }
         if failures.len() == before {

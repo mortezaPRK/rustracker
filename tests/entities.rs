@@ -623,3 +623,44 @@ fn ids_are_not_reused_while_the_tables_are_incomplete() {
     conn.execute_batch("DELETE FROM entities;").unwrap();
     assert_eq!(new(&env, "ticket", "three"), "T-3");
 }
+
+#[test]
+fn guards_need_a_state_the_current_workflow_defines() {
+    let env = Env::new();
+    env.edit_config(
+        "from: [ticket]\n    to: [ticket]",
+        "from: [ticket, rfc]\n    to: [ticket]",
+    );
+    new(&env, "rfc", "spec");
+    new(&env, "ticket", "work");
+    env.ok(&["link", "RFC-1", "blocks", "T-1"]);
+    env.ok(&env.current(&["move", "RFC-1", "accepted"]));
+    env.ok(&env.current(&["move", "T-1", WORKABLE]));
+    env.edit_config("must_be_in: [done]", "must_be_in: [accepted]");
+
+    // The state was removed from the workflow.
+    env.edit_config(
+        "accepted: {}, deprecated",
+        "approved: {}, accepted2: {}, deprecated",
+    );
+    env.edit_config("to: [accepted, deprecated]", "to: [approved, deprecated]");
+    env.edit_config("from: accepted, to", "from: approved, to");
+    env.edit_config("must_be_in: [accepted]", "must_be_in: [done, approved]");
+    env.ok(&["list", "--yes"]);
+    let err = env.fail(&env.current(&["move", "T-1", "in_progress"]));
+    assert!(err.contains("which its workflow does not define"), "{err}");
+
+    // The type lost its workflow, so it has no state at all.
+    env.edit_config("prefix: RFC, workflow: doc_review,", "prefix: RFC,");
+    env.edit_config("must_be_in: [done, approved]", "must_be_in: [done]");
+    env.ok(&["list", "--yes"]);
+    assert_eq!(env.json(&["get", "RFC-1"])["state"], Value::Null);
+    assert_eq!(env.json(&["refs", "T-1"])[0]["state"], Value::Null);
+    assert_eq!(env.json(&["list", "--state", "approved"]), json!([]));
+    assert_eq!(env.json(&["list", "--view", "workable"]), json!([]));
+    let err = env.fail(&env.current(&["move", "T-1", "in_progress"]));
+    assert!(
+        err.contains("RFC-1 must be in done, but has no state"),
+        "{err}"
+    );
+}
