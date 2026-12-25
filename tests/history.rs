@@ -21,6 +21,7 @@ fn created(type_name: &str, title: &str) -> Payload {
         fields: map(json!({ "priority": "med", "tags": [] })),
         body: "line one\nline two\n".into(),
         state: Some("ready/needs_decision".into()),
+        created_at: None,
     }
 }
 
@@ -60,6 +61,7 @@ fn seed(env: &Env) {
             fields: Map::new(),
             body: String::new(),
             state: None,
+            created_at: None,
         },
     );
     env.append(

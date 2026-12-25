@@ -281,6 +281,7 @@ mod tests {
                 .collect(),
             body: String::new(),
             state: None,
+            created_at: None,
         };
         db::append(&tx, "tester", Some("T-1"), created).unwrap();
         tx.commit().unwrap();

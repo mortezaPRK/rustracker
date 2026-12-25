@@ -30,6 +30,8 @@ pub enum Payload {
         fields: Map<String, Value>,
         body: String,
         state: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        created_at: Option<String>,
     },
     /// Only the changed fields; `null` removes one.
     FieldsPatched {
@@ -105,6 +107,7 @@ pub fn apply(current: Option<Entity>, event: &Event) -> Result<Entity> {
         fields,
         body,
         state,
+        created_at,
     } = &event.payload
     {
         ensure!(current.is_none(), "{id} already exists");
@@ -117,7 +120,7 @@ pub fn apply(current: Option<Entity>, event: &Event) -> Result<Entity> {
             fields: fields.clone(),
             body: body.clone(),
             embed: None,
-            created_at: event.ts.clone(),
+            created_at: created_at.clone().unwrap_or_else(|| event.ts.clone()),
             links: BTreeSet::new(),
             comments: Vec::new(),
         });

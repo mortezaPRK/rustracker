@@ -121,6 +121,9 @@ pub struct NewArgs {
     pub fields: Vec<(String, String)>,
     #[command(flatten)]
     pub body: BodyArgs,
+    /// Original creation time (RFC 3339)
+    #[arg(long, value_name = "TIME", value_parser = timestamp)]
+    pub created_at: Option<String>,
 }
 
 #[derive(Args)]
@@ -231,6 +234,12 @@ fn key_value(s: &str) -> Result<(String, String), String> {
     s.split_once('=')
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .ok_or_else(|| "expected KEY=VALUE".to_string())
+}
+
+fn timestamp(s: &str) -> Result<String, String> {
+    s.parse::<jiff::Timestamp>()
+        .map(|ts| format!("{ts:.3}"))
+        .map_err(|err| format!("expected an RFC 3339 time: {err}"))
 }
 
 #[cfg(test)]

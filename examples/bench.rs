@@ -185,6 +185,7 @@ fn created(rng: &mut Rng, entry: &Entry, i: usize) -> Payload {
         fields: fields.as_object().cloned().unwrap_or_default(),
         body: body(rng, entry.type_name),
         state: state(rng, entry.type_name),
+        created_at: None,
     }
 }
 

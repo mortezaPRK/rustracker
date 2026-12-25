@@ -21,6 +21,7 @@ fn add(env: &Env, id: &str, type_name: &str, title: &str, body: &str, fields: Va
         fields: fields.as_object().unwrap().clone(),
         body: body.into(),
         state: None,
+        created_at: None,
     };
     env.append(id, payload);
 }
