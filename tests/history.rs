@@ -216,6 +216,10 @@ fn diff_compares_two_points() {
     assert!(back.contains("- comment tester: first"), "{back}");
     assert!(back.contains("--- body@15\n+++ body@2\n"), "{back}");
 
+    let err = env.fail(&["diff", "T-1", "2", "17"]);
+    assert!(err.contains("no seq 17 yet; the latest is 16"), "{err}");
+    env.fail(&["diff", "T-1", "17", "2"]);
+
     // A seq of another entity is a valid point in time.
     assert!(env.ok(&["diff", "T-1", "3", "4"]).contains("no changes"));
 
