@@ -266,9 +266,9 @@ fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
-/// The config only allows names that are safe here for indexed fields.
+/// The JSON path of a field as an SQL literal. The label is escaped as in the stored JSON.
 fn field_path(name: &str) -> String {
-    format!("'$.\"{name}\"'")
+    quote(&format!("$.{}", Value::from(name)))
 }
 
 /// The two indexed expressions. The kind keeps apart values that `json_extract` alone would
