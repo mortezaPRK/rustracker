@@ -1,7 +1,7 @@
 mod fields;
 mod workflow;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
@@ -209,15 +209,24 @@ pub fn list(ctx: &mut Ctx, args: ListArgs) -> Result<()> {
     let flags = View {
         type_name: args.type_name,
         state: args.state,
-        filters: args
-            .filters
-            .into_iter()
-            .map(|(k, v)| (k, v.into()))
-            .collect(),
+        filters: BTreeMap::new(),
         can_transition_to: None,
     };
-    config.validate_view(&flags)?;
-    let mut views = vec![&flags];
+    // One view for each `--where`, so that repeating a field does not replace the earlier one.
+    let wheres: Vec<_> = args
+        .filters
+        .into_iter()
+        .map(|(name, value)| View {
+            type_name: flags.type_name.clone(),
+            state: None,
+            filters: BTreeMap::from([(name, value.into())]),
+            can_transition_to: None,
+        })
+        .collect();
+    for view in std::iter::once(&flags).chain(&wheres) {
+        config.validate_view(view)?;
+    }
+    let mut views: Vec<_> = std::iter::once(&flags).chain(&wheres).collect();
     if let Some(name) = &args.view {
         views.push(config.views.get(name).with_context(|| {
             let known: Vec<_> = config.views.keys().map(String::as_str).collect();
