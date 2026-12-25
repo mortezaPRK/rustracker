@@ -17,6 +17,8 @@ pub struct Change {
     pub hash: String,
     previous: Option<(String, Value)>,
     schema: Value,
+    /// The warnings the user agreed to, if they were asked.
+    agreed: Option<Vec<String>>,
 }
 
 /// Compare the config with the one last applied to the database, and apply it if allowed.
@@ -46,12 +48,14 @@ pub fn check(conn: &Connection, config: &Config, yes: bool, json: bool) -> Resul
         .collect();
 
     let previous = applied(conn)?;
+    let mut agreed = None;
     if let Some((old_hash, old_schema)) = &previous
         && *old_hash != hash
     {
         let mut lines = Vec::new();
         diff("", old_schema, &schema, &mut lines);
-        lines.extend(incompatible(config, &entities(conn)?));
+        let warnings = incompatible(config, &entities(conn)?);
+        lines.extend(warnings.iter().cloned());
         // Checked again when indexing, but this one spares a prompt that could only fail.
         db::check_duplicates(conn, config)?;
         let summary = format!(
@@ -65,14 +69,16 @@ pub fn check(conn: &Connection, config: &Config, yes: bool, json: bool) -> Resul
         if !json {
             eprintln!("{summary}");
         }
-        if !yes && !confirm()? {
-            bail!("config not applied");
+        if !yes {
+            ensure!(confirm()?, "config not applied");
+            agreed = Some(warnings);
         }
     }
     Ok(Change {
         hash,
         previous,
         schema,
+        agreed,
     })
 }
 
@@ -113,6 +119,12 @@ pub fn begin<'a>(
     if !db::complete(&tx)? {
         db::drop_indexes(&tx)?;
         db::rebuild(&tx)?;
+    }
+    if let Some(agreed) = &change.agreed {
+        ensure!(
+            *agreed == incompatible(config, &db::all(&tx)?),
+            "entities changed while waiting for an answer; rerun the command to see the new warnings"
+        );
     }
     db::append(
         &tx,
@@ -229,4 +241,43 @@ fn incompatible(config: &Config, entities: &[Entity]) -> Vec<String> {
         .into_iter()
         .map(|(problem, ids)| format!("warning: {problem}, used by {}", ids.join(", ")))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config;
+
+    #[test]
+    fn an_answer_does_not_cover_entities_that_appeared_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        config::init(Some(&path), false).unwrap();
+        let old = config::load(Some(&path)).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("[low, med, high]", "[low, med]")).unwrap();
+        let new = config::load(Some(&path)).unwrap();
+
+        let mut conn = db::open(&dir.path().join("tracker.db")).unwrap();
+        sync(&mut conn, &old, "tester", false, false).unwrap();
+        let mut change = check(&conn, &new, true, false).unwrap();
+        // As if the user was asked while there were no entities.
+        change.agreed = Some(Vec::new());
+
+        let tx = write(&mut conn, &change.previous.as_ref().unwrap().0).unwrap();
+        let created = Payload::EntityCreated {
+            type_name: "ticket".into(),
+            title: "t".into(),
+            fields: [("priority".to_string(), json!("high"))]
+                .into_iter()
+                .collect(),
+            body: String::new(),
+            state: None,
+        };
+        db::append(&tx, "tester", Some("T-1"), created).unwrap();
+        tx.commit().unwrap();
+
+        let err = begin(&mut conn, &new, &change, "tester").unwrap_err();
+        assert!(err.to_string().contains("entities changed"), "{err}");
+    }
 }
