@@ -421,9 +421,14 @@ pub fn embed_set(ctx: &mut Ctx, args: IdArgs, embed: bool) -> Result<()> {
 fn model_key(provider: &Embeddings) -> String {
     match provider {
         Embeddings::OpenaiCompat { model, .. } => model.clone(),
-        Embeddings::Command { command, model } => {
-            model.clone().unwrap_or_else(|| command.join(" "))
-        }
+        Embeddings::Command { command, model } => model.clone().unwrap_or_else(|| {
+            // Joined as before where that is unambiguous, so that stored vectors stay usable.
+            if command.iter().any(|a| a.is_empty() || a.contains(' ')) {
+                format!("command:{}", json!(command))
+            } else {
+                command.join(" ")
+            }
+        }),
     }
 }
 
@@ -528,6 +533,19 @@ mod tests {
             let err = embedding(reply).unwrap_err().to_string();
             assert!(err.contains("data[0].embedding"), "{err}");
         }
+    }
+
+    #[test]
+    fn model_keys_keep_argument_boundaries() {
+        let key = |args: &[&str]| {
+            model_key(&Embeddings::Command {
+                command: args.iter().map(|a| a.to_string()).collect(),
+                model: None,
+            })
+        };
+        assert_eq!(key(&["sh", "fake.sh"]), "sh fake.sh");
+        assert_ne!(key(&["sh", "model blue"]), key(&["sh", "model", "blue"]));
+        assert_ne!(key(&["a b", "c"]), key(&["a", "b c"]));
     }
 
     #[test]
