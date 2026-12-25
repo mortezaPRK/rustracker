@@ -12,6 +12,13 @@ use crate::config::Config;
 use crate::db;
 use crate::event::{Entity, Payload, fold};
 
+/// The config of this command compared with the one applied to the database.
+pub struct Change {
+    pub hash: String,
+    previous: Option<(String, Value)>,
+    schema: Value,
+}
+
 /// Compare the config with the one last applied to the database, and apply it if allowed.
 pub fn sync(
     conn: &mut Connection,
@@ -20,6 +27,13 @@ pub fn sync(
     yes: bool,
     json: bool,
 ) -> Result<String> {
+    let change = check(conn, config, yes, json)?;
+    apply(conn, config, &change, actor)?;
+    Ok(change.hash)
+}
+
+/// Compare the config, and ask before anything would be changed. Nothing is written.
+pub fn check(conn: &Connection, config: &Config, yes: bool, json: bool) -> Result<Change> {
     let schema = json!({
         "relations": config.relations,
         "workflows": config.workflows,
@@ -32,10 +46,9 @@ pub fn sync(
         .collect();
 
     let previous = applied(conn)?;
-    if let Some((old_hash, old_schema)) = &previous {
-        if *old_hash == hash {
-            return Ok(hash);
-        }
+    if let Some((old_hash, old_schema)) = &previous
+        && *old_hash != hash
+    {
         let mut lines = Vec::new();
         diff("", old_schema, &schema, &mut lines);
         lines.extend(incompatible(config, &entities(conn)?));
@@ -48,23 +61,48 @@ pub fn sync(
         if !yes && (json || !std::io::stdin().is_terminal()) {
             bail!("{summary}\nrerun with --yes to apply it");
         }
-        eprintln!("{summary}");
+        // With `--json`, stderr holds nothing but a possible error document.
+        if !json {
+            eprintln!("{summary}");
+        }
         if !yes && !confirm()? {
             bail!("config not applied");
         }
     }
+    Ok(Change {
+        hash,
+        previous,
+        schema,
+    })
+}
 
-    // Prompt without holding the write lock, then verify the answer still applies.
+/// Apply an approved change, if there is one.
+pub fn apply(conn: &mut Connection, config: &Config, change: &Change, actor: &str) -> Result<()> {
+    let applied = change.previous.as_ref().map(|(hash, _)| hash);
+    if applied != Some(&change.hash) {
+        begin(conn, config, change, actor)?.commit()?;
+    }
+    Ok(())
+}
+
+/// Start a write transaction with the change applied in it, so that both are committed or neither.
+pub fn begin<'a>(
+    conn: &'a mut Connection,
+    config: &Config,
+    change: &Change,
+    actor: &str,
+) -> Result<Transaction<'a>> {
+    // Prompting held no write lock, so verify that the answer still applies.
     let tx = conn.transaction()?;
     let current = applied(&tx)?;
     if current
         .as_ref()
-        .is_some_and(|(current, _)| *current == hash)
+        .is_some_and(|(current, _)| *current == change.hash)
     {
-        return Ok(hash);
+        return Ok(tx);
     }
     ensure!(
-        current == previous,
+        current == change.previous,
         "config changed concurrently; rerun the command"
     );
     // A new constraint must be checked against every entity, so restore the tables first. The old
@@ -78,13 +116,12 @@ pub fn sync(
         actor,
         None,
         Payload::ConfigUpdated {
-            hash: hash.clone(),
-            schema,
+            hash: change.hash.clone(),
+            schema: change.schema.clone(),
         },
     )?;
     db::sync_indexes(&tx, config)?;
-    tx.commit()?;
-    Ok(hash)
+    Ok(tx)
 }
 
 /// A write that uses the config must still be using the schema applied at startup.

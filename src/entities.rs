@@ -66,7 +66,7 @@ pub fn new(ctx: &mut Ctx, args: NewArgs) -> Result<()> {
     let ty = ctx.config.entity_type(&args.type_name)?;
     let workflow = ctx.config.workflow_of(&args.type_name);
 
-    let tx = schema::write(&mut ctx.conn, &ctx.schema_hash)?;
+    let tx = schema::write(&mut ctx.conn, &ctx.schema.hash)?;
     let id = db::next_id(&tx, &ctx.config.prefix_of(&args.type_name))?;
     let created = Payload::EntityCreated {
         fields: fields::initial(&tx, &args.type_name, ty, args.fields)?,
@@ -87,7 +87,7 @@ pub fn edit(ctx: &mut Ctx, args: EditArgs) -> Result<()> {
         "nothing to edit: pass --title, --field, --body or --body-file"
     );
 
-    let tx = schema::write(&mut ctx.conn, &ctx.schema_hash)?;
+    let tx = schema::begin(&mut ctx.conn, &ctx.config, &ctx.schema, &ctx.actor)?;
     let id = args.id.as_str();
     let entity = load_version(&tx, id, args.version)?;
     let append = |payload| db::append(&tx, &ctx.actor, Some(id), payload);
@@ -114,7 +114,7 @@ pub fn edit(ctx: &mut Ctx, args: EditArgs) -> Result<()> {
 }
 
 pub fn move_state(ctx: &mut Ctx, args: MoveArgs) -> Result<()> {
-    let tx = schema::write(&mut ctx.conn, &ctx.schema_hash)?;
+    let tx = schema::begin(&mut ctx.conn, &ctx.config, &ctx.schema, &ctx.actor)?;
     let entity = load_version(&tx, &args.id, args.version)?;
     if let Some(problem) = workflow::problem(&tx, &ctx.config, &entity, &args.state)? {
         bail!("cannot move {} to `{}`: {problem}", args.id, args.state);
@@ -136,7 +136,7 @@ pub fn comment(ctx: &mut Ctx, args: CommentArgs) -> Result<()> {
 }
 
 pub fn link(ctx: &mut Ctx, args: LinkArgs) -> Result<()> {
-    let tx = schema::write(&mut ctx.conn, &ctx.schema_hash)?;
+    let tx = schema::write(&mut ctx.conn, &ctx.schema.hash)?;
     let (src, dst) = check_link(&tx, &ctx.config, &args.src, &args.rel, &args.dst)?;
     add_link(&tx, &ctx.config, &ctx.actor, &src, &args.rel, &dst)?;
     tx.commit()?;
@@ -144,7 +144,7 @@ pub fn link(ctx: &mut Ctx, args: LinkArgs) -> Result<()> {
 }
 
 pub fn unlink(ctx: &mut Ctx, args: LinkArgs) -> Result<()> {
-    let tx = schema::write(&mut ctx.conn, &ctx.schema_hash)?;
+    let tx = schema::write(&mut ctx.conn, &ctx.schema.hash)?;
     let (src, dst) = (db::load(&tx, &args.src)?, db::load(&tx, &args.dst)?);
     let links = existing_links(&ctx.config, &src, &args.rel, &dst);
     ensure!(
