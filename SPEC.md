@@ -87,7 +87,11 @@ views:
 ```
 
 Field types: `string`, `int`, `float`, `bool`, `date` (YYYY-MM-DD), `enum` (with `values`), `list<T>`,
-`ref` (an existing entity ID). Options: `required`, `default`.
+`ref` (an existing entity ID). Options: `required`, `default`, `unique`, `index`.
+`unique: true` allows a value only once among entities of the type; unset values do not collide, and it
+cannot be combined with `default`. `index: true` speeds up `--where` and view filters on the field when
+the type is given (`unique` implies it). Neither applies to lists. A config change that makes existing
+values collide is refused.
 The config is validated on load (unknown type/state/workflow names, duplicate prefixes, unknown keys).
 
 ## Config change detection

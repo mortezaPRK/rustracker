@@ -3,12 +3,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use jiff::Timestamp;
+use rusqlite::types::Value as Sql;
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+    params_from_iter,
 };
 use serde_json::{Value, json};
 use ulid::Ulid;
 
+use crate::config::Config;
 use crate::event::{Entity, Event, Payload, apply, fold};
 use crate::search;
 
@@ -205,25 +208,106 @@ pub fn load(conn: &Connection, id: &str) -> Result<Entity> {
 
 /// Every entity, oldest first.
 pub fn all(conn: &Connection) -> Result<Vec<Entity>> {
-    matching(conn, None, None)
+    matching(conn, None, None, &[])
 }
 
 /// Every entity of this type and state (`ready` includes `ready/*`), oldest first. Filtering here
 /// saves reading and parsing the others.
+///
+/// `fields` are `(name, value)` pairs of indexed fields of `type_name`.
 pub fn matching(
     conn: &Connection,
     type_name: Option<&str>,
     state: Option<&str>,
+    fields: &[(&str, Value)],
 ) -> Result<Vec<Entity>> {
     let state = state.map(|s| s.strip_suffix("/*").unwrap_or(s));
+    let mut conditions = vec![
+        "(?1 IS NULL OR state = ?1 OR substr(state, 1, length(?1) + 1) = ?1 || '/')".to_string(),
+    ];
+    let mut values = vec![state.map_or(Sql::Null, |s| Sql::Text(s.to_string()))];
+    // SQLite only uses a partial index if the query repeats its condition literally.
+    if let Some(name) = type_name {
+        conditions.push(format!("type = {}", quote(name)));
+    }
+    for (name, value) in fields {
+        values.push(sql_value(value));
+        conditions.push(format!("{} = ?{}", field_expr(name), values.len()));
+    }
     conn.prepare(&format!(
-        "{SELECT} WHERE (?1 IS NULL OR type = ?1)
-         AND (?2 IS NULL OR state = ?2 OR substr(state, 1, length(?2) + 1) = ?2 || '/')
-         ORDER BY created_at, length(id), id"
+        "{SELECT} WHERE {} ORDER BY created_at, length(id), id",
+        conditions.join(" AND ")
     ))?
-    .query_map([type_name, state], |row| Ok(entity(row)))?
+    .query_map(params_from_iter(values), |row| Ok(entity(row)))?
     .map(|e| e?)
     .collect()
+}
+
+fn quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+/// The config only allows names that are safe here for indexed fields.
+fn field_expr(name: &str) -> String {
+    format!("json_extract(fields, '$.\"{name}\"')")
+}
+
+/// How `json_extract` returns a stored value.
+fn sql_value(value: &Value) -> Sql {
+    match value {
+        Value::Null => Sql::Null,
+        Value::Bool(b) => Sql::Integer((*b).into()),
+        Value::Number(n) => match n.as_i64() {
+            Some(n) => Sql::Integer(n),
+            None => n.as_f64().map_or(Sql::Null, Sql::Real),
+        },
+        Value::String(s) => Sql::Text(s.clone()),
+        value => Sql::Text(value.to_string()),
+    }
+}
+
+/// The entity of this type that has this value in a unique field.
+pub fn holder(
+    conn: &Connection,
+    type_name: &str,
+    field: &str,
+    value: &Value,
+) -> Result<Option<String>> {
+    let sql = format!(
+        "SELECT id FROM entities WHERE type = {} AND {} = ?1",
+        quote(type_name),
+        field_expr(field)
+    );
+    Ok(conn
+        .query_row(&sql, [sql_value(value)], |row| row.get(0))
+        .optional()?)
+}
+
+/// Make the field indexes match the config.
+pub fn sync_indexes(tx: &Transaction, config: &Config) -> Result<()> {
+    let old: Vec<String> = tx
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'index' AND name GLOB 'field:*'")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for name in old {
+        tx.execute_batch(&format!("DROP INDEX \"{}\"", name.replace('"', "\"\"")))?;
+    }
+    for (type_name, ty) in &config.types {
+        for (name, field) in &ty.fields {
+            if !field.unique && !field.index {
+                continue;
+            }
+            let unique = if field.unique { "UNIQUE" } else { "" };
+            let index = format!("field:{type_name}.{name}").replace('"', "\"\"");
+            tx.execute_batch(&format!(
+                "CREATE {unique} INDEX \"{index}\" ON entities({}) WHERE type = {}",
+                field_expr(name),
+                quote(type_name)
+            ))
+            .with_context(|| format!("cannot index types.{type_name}.fields.{name}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// `(rel, src)` of every link pointing at `id`. Outgoing links are in `Entity::links`.
@@ -236,9 +320,14 @@ pub fn incoming(conn: &Connection, id: &str) -> Result<Vec<(String, String)>> {
 
 fn save(tx: &Transaction, e: &Entity) -> Result<()> {
     tx.prepare_cached(
-        "INSERT OR REPLACE INTO entities
+        // Not `OR REPLACE`: that would delete another entity holding the same unique value.
+        "INSERT INTO entities
          (id, type, title, state, fields, body, embed, created_at, comments)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT (id) DO UPDATE SET
+         type = excluded.type, title = excluded.title, state = excluded.state,
+         fields = excluded.fields, body = excluded.body, embed = excluded.embed,
+         created_at = excluded.created_at, comments = excluded.comments",
     )?
     .execute(params![
         e.id,

@@ -1,6 +1,6 @@
 //! Converts and checks field values.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::Connection;
 use serde_json::{Map, Value};
 
@@ -104,12 +104,14 @@ pub fn to_text(value: &Value) -> String {
 /// Values for a new entity: the given ones, and defaults for the rest.
 pub fn initial(
     conn: &Connection,
+    type_name: &str,
     ty: &EntityType,
     given: Vec<(String, String)>,
 ) -> Result<Map<String, Value>> {
     let unset = ty.fields.keys().map(|name| (name.clone(), String::new()));
     let mut fields = parse_all(conn, ty, unset.chain(given))?;
     fields.retain(|_, value| !value.is_null());
+    check_unique(conn, type_name, ty, None, &fields)?;
     Ok(fields)
 }
 
@@ -122,6 +124,7 @@ pub fn changes(
 ) -> Result<Map<String, Value>> {
     let mut fields = parse_all(conn, ty, given)?;
     fields.retain(|name, value| entity.fields.get(name).unwrap_or(&Value::Null) != value);
+    check_unique(conn, &entity.type_name, ty, Some(&entity.id), &fields)?;
     Ok(fields)
 }
 
@@ -152,6 +155,27 @@ fn parse_all(
         out.insert(name, value);
     }
     Ok(out)
+}
+
+/// The index enforces this too; checking first names the entity in the way.
+fn check_unique(
+    conn: &Connection,
+    type_name: &str,
+    ty: &EntityType,
+    id: Option<&str>,
+    fields: &Map<String, Value>,
+) -> Result<()> {
+    for (name, value) in fields {
+        if value.is_null() || !ty.fields.get(name).is_some_and(|f| f.unique) {
+            continue;
+        }
+        if let Some(other) = db::holder(conn, type_name, name, value)?
+            && id != Some(other.as_str())
+        {
+            bail!("field `{name}` must be unique: {other} already has {value}");
+        }
+    }
+    Ok(())
 }
 
 fn check_refs(conn: &Connection, ty: &FieldType, value: &Value) -> Result<()> {
