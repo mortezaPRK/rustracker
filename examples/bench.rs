@@ -384,7 +384,13 @@ fn run(count: usize, per_entry: usize) -> Result<Vec<(&'static str, String)>> {
             json!(query)
         ),
     )?;
-    let config = config::load(Some(&config_path))?;
+    // A local `rustracker.yaml` is found from the current directory. Load from where `rt` will run,
+    // so that both see the same config.
+    let cwd = std::env::current_dir()?;
+    std::env::set_current_dir(&dir)?;
+    let config = config::load(Some(&config_path));
+    std::env::set_current_dir(cwd)?;
+    let config = config?;
 
     let bench = Bench {
         binary,
