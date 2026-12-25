@@ -151,6 +151,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: v${{ needs.prepare.outputs.version }}
         run: |
-          sha256sum rt-*.tar.gz > SHA256SUMS
-          gh release create "$TAG" rt-*.tar.gz SHA256SUMS --repo "$GITHUB_REPOSITORY" \
+          # Listed, so that a missing artifact fails here instead of being left out.
+          files=(rt-{x86_64,aarch64}-{unknown-linux-musl,apple-darwin}.tar.gz)
+          sha256sum "${files[@]}" > SHA256SUMS
+          gh release create "$TAG" "${files[@]}" SHA256SUMS --repo "$GITHUB_REPOSITORY" \
             --verify-tag --generate-notes --title "$TAG"
