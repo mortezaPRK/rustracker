@@ -244,21 +244,37 @@ pub fn compact(ctx: &mut Ctx, args: CompactArgs) -> Result<()> {
     );
     tx.commit()?;
 
+    // A reader can keep the write-ahead log from being truncated, which the pragma only reports
+    // in its result.
+    let mut pending = false;
     if args.vacuum {
-        ctx.conn
-            .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
+        pending = ctx
+            .conn
+            .execute_batch("VACUUM;")
+            .and_then(|()| {
+                ctx.conn
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+            })
             .context("history was compacted, but the database could not be vacuumed")?;
     }
 
-    let value = json!({
+    let mut value = json!({
         "folded_events": folded,
         "snapshots": snapshots,
         "removed_config_events": configs.len(),
     });
+    if pending {
+        value["vacuum_pending"] = true.into();
+    }
     emit(ctx.json, &value, || {
-        format!(
+        let mut text = format!(
             "folded {folded} events into {snapshots} snapshots, removed {} old config events",
             configs.len()
-        )
+        );
+        if pending {
+            text += "\ndisk space is not reclaimed yet, because the database is in use; \
+                     run `rt compact --vacuum` again later";
+        }
+        text
     })
 }
