@@ -29,6 +29,9 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS events_entity ON events(entity_id);
 CREATE INDEX IF NOT EXISTS events_kind ON events(kind);
+-- One entry per entity: compaction replaces its creation with a snapshot.
+CREATE INDEX IF NOT EXISTS events_created ON events(entity_id)
+    WHERE kind IN ('entity_created', 'snapshot');
 CREATE TABLE IF NOT EXISTS entities (
     id TEXT PRIMARY KEY,
     type TEXT NOT NULL,
@@ -160,14 +163,17 @@ pub fn parse_payload(kind: &str, payload: &str) -> Result<Payload> {
 }
 
 /// Next free ID for a prefix. Call it in the transaction that creates the entity.
-/// Entities are never deleted, so the highest existing number is the counter.
+/// Entities are never deleted, so the highest number in the history is the counter. The read
+/// tables may be incomplete.
 pub fn next_id(tx: &Transaction, prefix: &str) -> Result<String> {
     let start = format!("{prefix}-");
     let n: i64 = tx.query_row(
-        "SELECT COALESCE(MAX(CAST(substr(id, length(?1) + 1) AS INTEGER)), 0) + 1
-         FROM entities WHERE substr(id, 1, length(?1)) = ?1
-         AND instr(substr(id, length(?1) + 1), '-') = 0",
-        [&start],
+        // '.' follows '-', so the range is every ID that starts with the prefix.
+        "SELECT COALESCE(MAX(CAST(substr(entity_id, length(?1) + 1) AS INTEGER)), 0) + 1
+         FROM events INDEXED BY events_created
+         WHERE kind IN ('entity_created', 'snapshot') AND entity_id >= ?1 AND entity_id < ?2
+         AND instr(substr(entity_id, length(?1) + 1), '-') = 0",
+        [&start, &format!("{prefix}.")],
         |row| row.get(0),
     )?;
     Ok(format!("{start}{n}"))
