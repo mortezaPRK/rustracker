@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::Config;
 use crate::db;
+use crate::entities::referenced;
 use crate::event::{Entity, Payload, fold};
 
 /// The config of this command compared with the one applied to the database.
@@ -206,6 +207,7 @@ fn entities(conn: &Connection) -> Result<Vec<Entity>> {
 
 /// Warnings about existing entities that no longer fit the config.
 fn incompatible(config: &Config, entities: &[Entity]) -> Vec<String> {
+    let known: BTreeSet<&str> = entities.iter().map(|e| e.id.as_str()).collect();
     let mut problems: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for e in entities {
         let name = &e.type_name;
@@ -227,7 +229,16 @@ fn incompatible(config: &Config, entities: &[Entity]) -> Vec<String> {
                 Some(definition) if definition.check(value).is_err() => {
                     add(format!("field `{field}` of `{name}` has an invalid value"));
                 }
-                Some(_) => {}
+                Some(definition) => {
+                    if referenced(&definition.ty, value)
+                        .iter()
+                        .any(|id| !known.contains(id))
+                    {
+                        add(format!(
+                            "field `{field}` of `{name}` refers to a missing entity"
+                        ));
+                    }
+                }
             }
         }
         for (field, definition) in &ty.fields {
