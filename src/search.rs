@@ -29,6 +29,22 @@ CREATE TABLE IF NOT EXISTS vectors (
 );
 ";
 
+/// `fts` can only find a row quickly by rowid, so `fts_rows` remembers each entity's.
+/// Databases that predate it get it filled from the existing index.
+pub fn migrate(conn: &mut Connection) -> Result<()> {
+    let sql = "SELECT 1 FROM sqlite_master WHERE name = 'fts_rows'";
+    if conn.prepare(sql)?.exists([])? {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS fts_rows (row INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE);
+         INSERT OR IGNORE INTO fts_rows (row, id) SELECT rowid, id FROM fts;",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// Longest piece of a body embedded as one vector, in bytes.
 const CHUNK: usize = 1500;
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -40,15 +56,23 @@ pub fn index(tx: &Transaction, entity: &Entity) -> Result<()> {
         .values()
         .map(|v| v.as_str().map_or_else(|| v.to_string(), String::from))
         .collect();
-    tx.prepare_cached("DELETE FROM fts WHERE id = ?1")?
+    tx.prepare_cached("INSERT OR IGNORE INTO fts_rows (id) VALUES (?1)")?
         .execute([&entity.id])?;
-    tx.prepare_cached("INSERT INTO fts (id, title, body, fields) VALUES (?1, ?2, ?3, ?4)")?
-        .execute(params![
-            entity.id,
-            entity.title,
-            entity.body,
-            fields.join("\n")
-        ])?;
+    let row: i64 = tx
+        .prepare_cached("SELECT row FROM fts_rows WHERE id = ?1")?
+        .query_row([&entity.id], |row| row.get(0))?;
+    tx.prepare_cached("DELETE FROM fts WHERE rowid = ?1")?
+        .execute([row])?;
+    tx.prepare_cached(
+        "INSERT INTO fts (rowid, id, title, body, fields) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?
+    .execute(params![
+        row,
+        entity.id,
+        entity.title,
+        entity.body,
+        fields.join("\n")
+    ])?;
 
     tx.prepare_cached("DELETE FROM chunks WHERE entity_id = ?1")?
         .execute([&entity.id])?;
@@ -67,7 +91,7 @@ pub fn index(tx: &Transaction, entity: &Entity) -> Result<()> {
 
 /// Called by `rt rebuild` before every entity is indexed again.
 pub fn clear(tx: &Transaction) -> Result<()> {
-    tx.execute_batch("DELETE FROM fts; DELETE FROM chunks;")?;
+    tx.execute_batch("DELETE FROM fts; DELETE FROM fts_rows; DELETE FROM chunks;")?;
     Ok(())
 }
 
