@@ -38,15 +38,9 @@ pub fn sync(
         }
         let mut lines = Vec::new();
         diff("", old_schema, &schema, &mut lines);
-        let entities = db::all(conn)?;
-        lines.extend(incompatible(config, &entities));
-        let duplicates = duplicates(config, &entities);
-        ensure!(
-            duplicates.is_empty(),
-            "config cannot be applied, existing values are not unique:\n{}\n\
-             revert the config, change those values, then apply it again",
-            duplicates.join("\n")
-        );
+        lines.extend(incompatible(config, &db::all(conn)?));
+        // Checked again when indexing, but this one spares a prompt that could only fail.
+        db::check_duplicates(conn, config)?;
         let summary = format!(
             "config differs from the one applied to this database:\n{}",
             lines.join("\n")
@@ -139,27 +133,6 @@ fn diff(path: &str, old: &Value, new: &Value, out: &mut Vec<String>) {
         (_, Value::Null) => out.push(format!("  - {path}")),
         _ => out.push(format!("  ~ {path}: {old} -> {new}")),
     }
-}
-
-/// Values that break a `unique` field.
-fn duplicates(config: &Config, entities: &[Entity]) -> Vec<String> {
-    let mut holders: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-    for e in entities {
-        let Some(ty) = config.types.get(&e.type_name) else {
-            continue;
-        };
-        for (field, value) in &e.fields {
-            if ty.fields.get(field).is_some_and(|f| f.unique) {
-                let key = format!("`{field}` of `{}` is {value}", e.type_name);
-                holders.entry(key).or_default().push(&e.id);
-            }
-        }
-    }
-    holders
-        .into_iter()
-        .filter(|(_, ids)| ids.len() > 1)
-        .map(|(key, ids)| format!("  {key} in {}", ids.join(", ")))
-        .collect()
 }
 
 /// Warnings about existing entities that no longer fit the config.

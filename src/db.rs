@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use jiff::Timestamp;
 use rusqlite::types::Value as Sql;
 use rusqlite::{
@@ -231,8 +231,8 @@ pub fn matching(
         conditions.push(format!("type = {}", quote(name)));
     }
     for (name, value) in fields {
-        values.push(sql_value(value));
-        conditions.push(format!("{} = ?{}", field_expr(name), values.len()));
+        conditions.push(field_condition(name, values.len() + 1));
+        values.extend([Sql::Text(sql_kind(value).to_string()), sql_value(value)]);
     }
     conn.prepare(&format!(
         "{SELECT} WHERE {} ORDER BY created_at, length(id), id",
@@ -248,8 +248,33 @@ fn quote(text: &str) -> String {
 }
 
 /// The config only allows names that are safe here for indexed fields.
-fn field_expr(name: &str) -> String {
-    format!("json_extract(fields, '$.\"{name}\"')")
+fn field_path(name: &str) -> String {
+    format!("'$.\"{name}\"'")
+}
+
+/// The two indexed expressions. The kind keeps apart values that `json_extract` alone would
+/// not, such as `true` and `1` left behind by a change of the field's type.
+fn field_exprs(name: &str) -> (String, String) {
+    let path = field_path(name);
+    let kind = format!(
+        "CASE json_type(fields, {path}) WHEN 'integer' THEN 'number' WHEN 'real' THEN 'number' \
+         WHEN 'true' THEN 'bool' WHEN 'false' THEN 'bool' ELSE json_type(fields, {path}) END"
+    );
+    (kind, format!("json_extract(fields, {path})"))
+}
+
+fn sql_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        _ => "text",
+    }
+}
+
+/// Matches a field against the parameters `?first` (kind) and the one after it (value).
+fn field_condition(name: &str, first: usize) -> String {
+    let (kind, value) = field_exprs(name);
+    format!("{kind} = ?{first} AND {value} = ?{}", first + 1)
 }
 
 /// How `json_extract` returns a stored value.
@@ -274,17 +299,57 @@ pub fn holder(
     value: &Value,
 ) -> Result<Option<String>> {
     let sql = format!(
-        "SELECT id FROM entities WHERE type = {} AND {} = ?1",
+        "SELECT id FROM entities WHERE type = {} AND {}",
         quote(type_name),
-        field_expr(field)
+        field_condition(field, 1)
     );
     Ok(conn
-        .query_row(&sql, [sql_value(value)], |row| row.get(0))
+        .query_row(&sql, params![sql_kind(value), sql_value(value)], |row| {
+            row.get(0)
+        })
         .optional()?)
+}
+
+/// Values that break a `unique` field, compared the way its index compares them.
+pub fn duplicates(conn: &Connection, config: &Config) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for (type_name, ty) in &config.types {
+        for (name, _) in ty.fields.iter().filter(|(_, f)| f.unique) {
+            let (kind, value) = field_exprs(name);
+            let mut stmt = conn.prepare(&format!(
+                "SELECT min(fields -> {}), group_concat(id, ', ' ORDER BY length(id), id)
+                 FROM entities WHERE type = {} AND {value} IS NOT NULL
+                 GROUP BY {kind}, {value} HAVING count(*) > 1",
+                field_path(name),
+                quote(type_name)
+            ))?;
+            let rows = stmt.query_map([], |row| {
+                let (value, ids): (String, String) = (row.get(0)?, row.get(1)?);
+                Ok(format!("  `{name}` of `{type_name}` is {value} in {ids}"))
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Fails if existing values break a `unique` field.
+pub fn check_duplicates(conn: &Connection, config: &Config) -> Result<()> {
+    let duplicates = duplicates(conn, config)?;
+    ensure!(
+        duplicates.is_empty(),
+        "config cannot be applied, existing values are not unique:\n{}\n\
+         revert the config, change those values, then apply it again",
+        duplicates.join("\n")
+    );
+    Ok(())
 }
 
 /// Make the field indexes match the config.
 pub fn sync_indexes(tx: &Transaction, config: &Config) -> Result<()> {
+    check_duplicates(tx, config)?;
     let old: Vec<String> = tx
         .prepare("SELECT name FROM sqlite_schema WHERE type = 'index' AND name GLOB 'field:*'")?
         .query_map([], |row| row.get(0))?
@@ -292,20 +357,19 @@ pub fn sync_indexes(tx: &Transaction, config: &Config) -> Result<()> {
     for name in old {
         tx.execute_batch(&format!("DROP INDEX \"{}\"", name.replace('"', "\"\"")))?;
     }
-    for (type_name, ty) in &config.types {
-        for (name, field) in &ty.fields {
-            if !field.unique && !field.index {
-                continue;
-            }
-            let unique = if field.unique { "UNIQUE" } else { "" };
-            let index = format!("field:{type_name}.{name}").replace('"', "\"\"");
-            tx.execute_batch(&format!(
-                "CREATE {unique} INDEX \"{index}\" ON entities({}) WHERE type = {}",
-                field_expr(name),
-                quote(type_name)
-            ))
-            .with_context(|| format!("cannot index types.{type_name}.fields.{name}"))?;
-        }
+    let indexed = config.types.iter().flat_map(|(type_name, ty)| {
+        let fields = ty.fields.iter().filter(|(_, f)| f.unique || f.index);
+        fields.map(move |(name, field)| (type_name, name, field))
+    });
+    // Numbered, because SQLite ignores case in names and `area` and `Area` are two fields.
+    for (i, (type_name, name, field)) in indexed.enumerate() {
+        let unique = if field.unique { "UNIQUE" } else { "" };
+        let (kind, value) = field_exprs(name);
+        tx.execute_batch(&format!(
+            "CREATE {unique} INDEX \"field:{i}\" ON entities({kind}, {value}) WHERE type = {}",
+            quote(type_name)
+        ))
+        .with_context(|| format!("cannot index types.{type_name}.fields.{name}"))?;
     }
     Ok(())
 }
@@ -361,4 +425,28 @@ pub fn rebuild(conn: &mut Connection) -> Result<(usize, usize)> {
     }
     tx.commit()?;
     Ok((events.len(), entities.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_lookups_use_the_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let (kind, value) = field_exprs("area");
+        conn.execute_batch(&format!(
+            "CREATE INDEX by_area ON entities({kind}, {value}) WHERE type = 'rfc'"
+        ))
+        .unwrap();
+        let sql = format!(
+            "EXPLAIN QUERY PLAN SELECT id FROM entities WHERE type = 'rfc' AND {}",
+            field_condition("area", 1)
+        );
+        let plan: String = conn
+            .query_row(&sql, ["text", "cli"], |row| row.get(3))
+            .unwrap();
+        assert!(plan.contains("by_area"), "{plan}");
+    }
 }

@@ -7,13 +7,27 @@ use serde_json::Value;
 const AREA: &str = "area: { type: string }";
 const UNIQUE_AREA: &str = "area: { type: string, unique: true }";
 
+/// `type.field` of every field index.
 fn indexes(env: &Env) -> Vec<String> {
     let conn = db::open(&env.db()).unwrap();
     let mut stmt = conn
-        .prepare("SELECT name FROM sqlite_schema WHERE name GLOB 'field:*' ORDER BY name")
+        .prepare("SELECT sql FROM sqlite_schema WHERE name GLOB 'field:*' ORDER BY name")
         .unwrap();
     let names = stmt.query_map([], |row| row.get(0)).unwrap();
-    names.map(Result::unwrap).collect()
+    names
+        .map(|sql| {
+            let sql: String = sql.unwrap();
+            let field = sql
+                .split("'$.\"")
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap();
+            let type_name = sql.rsplit('\'').nth(1).unwrap();
+            format!("{type_name}.{field}")
+        })
+        .collect()
 }
 
 fn ids(value: &Value) -> Vec<&str> {
@@ -63,7 +77,7 @@ fn indexes_follow_the_config() {
     env.edit_config(AREA, "area: { type: string, index: true }");
     env.edit_config("default: med", "default: med, index: true");
     env.ok(&["list", "--yes"]);
-    assert_eq!(indexes(&env), ["field:rfc.area", "field:ticket.priority"]);
+    assert_eq!(indexes(&env), ["rfc.area", "ticket.priority"]);
 
     env.ok(&rfc("a", "area=cli"));
     env.ok(&rfc("b", "area=db"));
@@ -76,7 +90,7 @@ fn indexes_follow_the_config() {
 
     env.edit_config("area: { type: string, index: true }", AREA);
     env.ok(&["list", "--yes"]);
-    assert_eq!(indexes(&env), ["field:ticket.priority"]);
+    assert_eq!(indexes(&env), ["ticket.priority"]);
 }
 
 #[test]
@@ -97,5 +111,42 @@ fn duplicates_block_a_new_constraint() {
     env.ok(&env.current(&["edit", "RFC-2", "--field", "area=db"]));
     env.edit_config(AREA, UNIQUE_AREA);
     env.ok(&["list", "--yes"]);
-    assert_eq!(indexes(&env), ["field:rfc.area"]);
+    assert_eq!(indexes(&env), ["rfc.area"]);
+}
+
+#[test]
+fn names_differing_only_in_case_can_both_be_indexed() {
+    let env = Env::new();
+    env.edit_config(
+        AREA,
+        &format!("{UNIQUE_AREA}, Area: {{ type: string, index: true }}"),
+    );
+    env.ok(&["list", "--yes"]);
+    assert_eq!(indexes(&env).len(), 2);
+}
+
+#[test]
+fn values_left_by_a_type_change_stay_distinct() {
+    let env = Env::new();
+    env.edit_config(AREA, "area: { type: bool }");
+    env.ok(&rfc("a", "area=true"));
+    env.edit_config("area: { type: bool }", "area: { type: int, unique: true }");
+    env.ok(&["list", "--yes"]);
+    env.ok(&rfc("b", "area=1"));
+    let err = env.fail(&rfc("c", "area=1"));
+    assert!(err.contains("RFC-2 already has 1"), "{err}");
+}
+
+#[test]
+fn duplicates_are_found_the_way_the_index_compares() {
+    let env = Env::new();
+    env.edit_config(AREA, "area: { type: float }");
+    env.ok(&rfc("a", "area=0.0"));
+    env.ok(&rfc("b", "area=-0.0"));
+    env.edit_config(
+        "area: { type: float }",
+        "area: { type: float, unique: true }",
+    );
+    let err = env.fail(&["list", "--yes"]);
+    assert!(err.contains("in RFC-1, RFC-2"), "{err}");
 }
