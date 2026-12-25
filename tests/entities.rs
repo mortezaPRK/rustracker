@@ -608,3 +608,18 @@ fn one_of_several_concurrent_edits_wins() {
     assert_eq!(env.json(&["get", "T-1"])["title"], titles[winners[0]]);
     assert_eq!(event_count(&env, "T-1"), 2);
 }
+
+#[test]
+fn ids_are_not_reused_while_the_tables_are_incomplete() {
+    let env = Env::new();
+    new(&env, "ticket", "one");
+    let conn = db::open(&env.db()).unwrap();
+    conn.execute_batch("DELETE FROM entities;").unwrap();
+    assert_eq!(new(&env, "ticket", "two"), "T-2");
+    env.ok(&["rebuild"]);
+    assert_eq!(ids(&env.json(&["list"])), ["T-1", "T-2"]);
+    env.ok(&["comment", "T-1", "snapshot me"]);
+    env.ok(&["compact"]);
+    conn.execute_batch("DELETE FROM entities;").unwrap();
+    assert_eq!(new(&env, "ticket", "three"), "T-3");
+}
