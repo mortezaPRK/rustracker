@@ -417,3 +417,18 @@ fn schema_changes_report_dangling_references() {
         assert!(err.contains(expected), "{expected} missing in {err}");
     }
 }
+
+#[test]
+fn usage_errors_are_json_too() {
+    let env = Env::new();
+    for args in [
+        &["--json", "list", "--where", "wrong"][..],
+        &["nonsense", "--json"],
+        &["get", "--json"],
+    ] {
+        let err: Value = serde_json::from_str(&env.fail(args)).unwrap();
+        assert!(!err["error"].as_str().unwrap().is_empty(), "{args:?}");
+    }
+    assert!(env.fail(&["get"]).starts_with("error: "));
+    assert!(env.ok(&["list", "--json", "--help"]).contains("Usage:"));
+}
