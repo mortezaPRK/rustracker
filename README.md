@@ -11,6 +11,9 @@ Download the latest [release](https://github.com/mortezaPRK/rustracker/releases)
   set -eu # stop before installing if anything fails
   target=aarch64-apple-darwin
   url=https://github.com/mortezaPRK/rustracker/releases/latest/download
+  dir=$(mktemp -d) # so that no file of yours is overwritten
+  trap 'rm -rf "$dir"' EXIT
+  cd "$dir"
   curl --fail-early -fsSLO "$url/rt-$target.tar.gz" -O "$url/SHA256SUMS"
   sum=$(grep "  rt-$target.tar.gz\$" SHA256SUMS)
   echo "$sum" | shasum -a 256 -c -
