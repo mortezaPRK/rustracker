@@ -13,7 +13,7 @@ use crate::config::{Config, View};
 use crate::event::{Entity, Link, Payload};
 use crate::{Ctx, db, emit, schema};
 
-pub use fields::to_text;
+pub use fields::{referenced, to_text};
 
 /// A link as seen from one of its ends.
 #[derive(Serialize)]

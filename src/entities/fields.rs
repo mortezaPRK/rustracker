@@ -183,12 +183,19 @@ fn check_unique(
     Ok(())
 }
 
-fn check_refs(conn: &Connection, ty: &FieldType, value: &Value) -> Result<()> {
+/// Every entity ID that a value of this type points at.
+pub fn referenced<'a>(ty: &FieldType, value: &'a Value) -> Vec<&'a str> {
     match (ty, value) {
-        (FieldType::Ref, Value::String(id)) => db::load(conn, id).map(drop),
+        (FieldType::Ref, Value::String(id)) => vec![id],
         (FieldType::List(item), Value::Array(values)) => {
-            values.iter().try_for_each(|v| check_refs(conn, item, v))
+            values.iter().flat_map(|v| referenced(item, v)).collect()
         }
-        _ => Ok(()),
+        _ => Vec::new(),
     }
+}
+
+fn check_refs(conn: &Connection, ty: &FieldType, value: &Value) -> Result<()> {
+    referenced(ty, value)
+        .into_iter()
+        .try_for_each(|id| db::load(conn, id).map(drop))
 }

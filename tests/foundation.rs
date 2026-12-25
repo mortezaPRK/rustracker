@@ -394,3 +394,26 @@ fn a_closed_pipe_is_not_an_error() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn schema_changes_report_dangling_references() {
+    let env = Env::new();
+    env.ok(&["new", "rfc", "--title", "a", "--field", "area=T-500"]);
+    env.ok(&[
+        "new",
+        "ticket",
+        "--title",
+        "t",
+        "--field",
+        "tags=RFC-1,T-501",
+    ]);
+    env.edit_config("area: { type: string }", "area: { type: ref }");
+    env.edit_config("type: list<string>", "type: list<ref>");
+    let err = env.fail(&["list"]);
+    for expected in [
+        "field `area` of `rfc` refers to a missing entity, used by RFC-1",
+        "field `tags` of `ticket` refers to a missing entity, used by T-1",
+    ] {
+        assert!(err.contains(expected), "{expected} missing in {err}");
+    }
+}
