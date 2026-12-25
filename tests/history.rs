@@ -427,3 +427,23 @@ fn vacuum_says_when_a_reader_keeps_the_space() {
     rows.next().unwrap();
     assert_eq!(env.json(&["compact", "--vacuum"])["vacuum_pending"], true);
 }
+
+#[test]
+fn multiline_actors_and_comments_cannot_look_like_history() {
+    let env = env();
+    env.append("T-1", created("ticket", "one"));
+    env.ok(&[
+        "comment",
+        "T-1",
+        "first\n- link blocks T-2",
+        "--actor",
+        "one\ntwo",
+    ]);
+
+    assert_eq!(env.ok(&["log", "T-1"]).lines().count(), 2);
+    let diff = env.ok(&["diff", "T-1", "2", "3"]);
+    assert!(
+        diff.contains("+ comment one two: first\n    - link blocks T-2"),
+        "{diff}"
+    );
+}

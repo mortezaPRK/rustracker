@@ -23,9 +23,12 @@ pub fn log(ctx: &mut Ctx, args: LogArgs) -> Result<()> {
     })
 }
 
+/// Keep free text on the line it is written on.
+fn short(text: &str) -> String {
+    text.replace(['\r', '\n'], " ")
+}
+
 fn line(event: &Event) -> String {
-    // Keep every event on one line.
-    let short = |text: &str| text.replace(['\r', '\n'], " ");
     let detail = match &event.payload {
         Payload::ConfigUpdated { hash, .. } => format!("config_updated {hash:.12}"),
         Payload::EntityCreated {
@@ -55,7 +58,7 @@ fn line(event: &Event) -> String {
         "{} {} {} {} {detail}",
         event.seq,
         event.ts,
-        event.actor,
+        short(&event.actor),
         event.entity_id.as_deref().unwrap_or("-"),
     )
 }
@@ -143,7 +146,9 @@ pub fn diff(ctx: &mut Ctx, args: DiffArgs) -> Result<()> {
     let (removed, added) = (&old.comments[common..], &new.comments[common..]);
     for (sign, comments) in [('-', removed), ('+', added)] {
         for c in comments {
-            text.push(format!("{sign} comment {}: {}", c.actor, c.text));
+            // Indented, so that no line of it reads as another change.
+            let body = c.text.replace("\r\n", "\n").replace(['\r', '\n'], "\n    ");
+            text.push(format!("{sign} comment {}: {body}", short(&c.actor)));
         }
     }
 
