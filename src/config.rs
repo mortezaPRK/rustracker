@@ -331,8 +331,13 @@ impl Config {
             .relations
             .get(rel)
             .with_context(|| format!("guard: unknown relation `{rel}`"))?;
+        // A symmetric link is followed from either end, so both sides can be the one guarded on.
+        let mut types = relation.from.clone();
+        if relation.symmetric {
+            types.extend(relation.to.clone());
+        }
         for pattern in &guard.must_be_in {
-            self.check_state(&relation.from, pattern).context("guard")?;
+            self.check_state(&types, pattern).context("guard")?;
         }
         Ok(())
     }
@@ -593,6 +598,21 @@ mod tests {
             "can_transition_to: x",
             "unknown state `x`",
         );
+    }
+
+    #[test]
+    fn symmetric_guards_may_name_states_of_either_end() {
+        let relation = "blocks:\n    from: [ticket]\n    to: [ticket]";
+        let config = EXAMPLE
+            .replacen(
+                relation,
+                "blocks:\n    from: [ticket]\n    to: [rfc]\n    symmetric: true",
+                1,
+            )
+            .replacen("must_be_in: [done]", "must_be_in: [accepted]", 1);
+        assert_ne!(config, EXAMPLE);
+        check(&config).unwrap();
+        assert!(check(&config.replacen("symmetric: true", "symmetric: false", 1)).is_err());
     }
 
     #[test]
