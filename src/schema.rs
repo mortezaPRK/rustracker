@@ -34,6 +34,11 @@ pub fn sync(
     let previous = applied(conn)?;
     if let Some((old_hash, old_schema)) = &previous {
         if *old_hash == hash {
+            if !db::indexes_current(conn, config)? {
+                let tx = write(conn, &hash)?;
+                db::sync_indexes(&tx, config)?;
+                tx.commit()?;
+            }
             return Ok(hash);
         }
         let mut lines = Vec::new();

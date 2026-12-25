@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -255,12 +256,17 @@ fn field_path(name: &str) -> String {
 /// The two indexed expressions. The kind keeps apart values that `json_extract` alone would
 /// not, such as `true` and `1` left behind by a change of the field's type.
 fn field_exprs(name: &str) -> (String, String) {
+    column_exprs("fields", name)
+}
+
+/// The same for another row's fields, such as `NEW.fields` in a trigger.
+fn column_exprs(column: &str, name: &str) -> (String, String) {
     let path = field_path(name);
     let kind = format!(
-        "CASE json_type(fields, {path}) WHEN 'integer' THEN 'number' WHEN 'real' THEN 'number' \
-         WHEN 'true' THEN 'bool' WHEN 'false' THEN 'bool' ELSE json_type(fields, {path}) END"
+        "CASE json_type({column}, {path}) WHEN 'integer' THEN 'number' WHEN 'real' THEN 'number' \
+         WHEN 'true' THEN 'bool' WHEN 'false' THEN 'bool' ELSE json_type({column}, {path}) END"
     );
-    (kind, format!("json_extract(fields, {path})"))
+    (kind, format!("json_extract({column}, {path})"))
 }
 
 fn sql_kind(value: &Value) -> &'static str {
@@ -347,29 +353,90 @@ pub fn check_duplicates(conn: &Connection, config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Make the field indexes match the config.
-pub fn sync_indexes(tx: &Transaction, config: &Config) -> Result<()> {
-    check_duplicates(tx, config)?;
-    let old: Vec<String> = tx
-        .prepare("SELECT name FROM sqlite_schema WHERE type = 'index' AND name GLOB 'field:*'")?
-        .query_map([], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    for name in old {
-        tx.execute_batch(&format!("DROP INDEX \"{}\"", name.replace('"', "\"\"")))?;
-    }
+/// One index or trigger that the config asks for.
+struct FieldObject {
+    name: String,
+    sql: String,
+    /// Where in the config it comes from.
+    at: String,
+}
+
+/// The field indexes, and for each unique one the triggers that guard it. An older `rt` saves
+/// entities with `INSERT OR REPLACE`, which a unique index alone turns into deleting the other one.
+fn field_objects(config: &Config) -> Vec<FieldObject> {
     let indexed = config.types.iter().flat_map(|(type_name, ty)| {
         let fields = ty.fields.iter().filter(|(_, f)| f.unique || f.index);
         fields.map(move |(name, field)| (type_name, name, field))
     });
+    let mut out = Vec::new();
     // Numbered, because SQLite ignores case in names and `area` and `Area` are two fields.
     for (i, (type_name, name, field)) in indexed.enumerate() {
-        let unique = if field.unique { "UNIQUE" } else { "" };
+        let at = format!("types.{type_name}.fields.{name}");
+        let type_value = quote(type_name);
         let (kind, value) = field_exprs(name);
-        tx.execute_batch(&format!(
-            "CREATE {unique} INDEX \"field:{i}\" ON entities({kind}, {value}) WHERE type = {}",
-            quote(type_name)
-        ))
-        .with_context(|| format!("cannot index types.{type_name}.fields.{name}"))?;
+        let unique = if field.unique { "UNIQUE " } else { "" };
+        let index = format!("field:{i}");
+        out.push(FieldObject {
+            sql: format!(
+                "CREATE {unique}INDEX \"{index}\" ON entities({kind}, {value}) \
+                 WHERE type = {type_value}"
+            ),
+            name: index,
+            at: at.clone(),
+        });
+        if !field.unique {
+            continue;
+        }
+        let (new_kind, new_value) = column_exprs("NEW.fields", name);
+        let message = quote(&format!("field `{name}` of `{type_name}` must be unique"));
+        for event in ["INSERT", "UPDATE"] {
+            let trigger = format!("unique:{i}:{}", event.to_lowercase());
+            out.push(FieldObject {
+                sql: format!(
+                    "CREATE TRIGGER \"{trigger}\" BEFORE {event} ON entities \
+                     WHEN NEW.type = {type_value} AND EXISTS (SELECT 1 FROM entities \
+                     WHERE type = {type_value} AND {kind} = {new_kind} \
+                     AND {value} = {new_value} AND id <> NEW.id) \
+                     BEGIN SELECT RAISE(ABORT, {message}); END"
+                ),
+                name: trigger,
+                at: at.clone(),
+            });
+        }
+    }
+    out
+}
+
+/// `(type, name, sql)` of the field indexes and triggers in the database.
+fn installed(conn: &Connection) -> Result<Vec<(String, String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT type, name, sql FROM sqlite_schema
+         WHERE type IN ('index', 'trigger') AND (name GLOB 'field:*' OR name GLOB 'unique:*')",
+    )?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Whether the database has exactly the indexes and triggers the config asks for. An older `rt`
+/// changes the applied schema without touching them.
+pub fn indexes_current(conn: &Connection, config: &Config) -> Result<bool> {
+    let have: BTreeSet<_> = installed(conn)?
+        .into_iter()
+        .map(|(_, _, sql)| sql)
+        .collect();
+    let want: BTreeSet<_> = field_objects(config).into_iter().map(|o| o.sql).collect();
+    Ok(have == want)
+}
+
+/// Make the field indexes and triggers match the config.
+pub fn sync_indexes(tx: &Transaction, config: &Config) -> Result<()> {
+    check_duplicates(tx, config)?;
+    for (kind, name, _) in installed(tx)? {
+        tx.execute_batch(&format!("DROP {kind} \"{}\"", name.replace('"', "\"\"")))?;
+    }
+    for object in field_objects(config) {
+        tx.execute_batch(&object.sql)
+            .with_context(|| format!("cannot create {} for {}", object.name, object.at))?;
     }
     Ok(())
 }

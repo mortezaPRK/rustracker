@@ -164,3 +164,55 @@ fn rebuild_restores_field_indexes() {
     env.ok(&["rebuild"]);
     assert_eq!(indexes(&env), ["rfc.area", "ticket.priority"]);
 }
+
+#[test]
+fn a_writer_that_replaces_rows_cannot_delete_another_entity() {
+    let env = Env::new();
+    env.edit_config(AREA, UNIQUE_AREA);
+    env.ok(&rfc("a", "area=cli"));
+    env.ok(&rfc("b", "area=db"));
+
+    // How releases without `unique` save an entity.
+    let conn = db::open(&env.db()).unwrap();
+    let columns = "(id, type, title, fields, body, created_at, comments)";
+    for sql in [
+        format!(
+            "INSERT OR REPLACE INTO entities {columns}
+             VALUES ('RFC-3', 'rfc', 'c', '{{\"area\":\"cli\"}}', '', '', '[]')"
+        ),
+        "UPDATE OR REPLACE entities SET fields = '{\"area\":\"cli\"}' WHERE id = 'RFC-2'".into(),
+    ] {
+        let err = conn.execute(&sql, []).unwrap_err().to_string();
+        assert_eq!(err, "field `area` of `rfc` must be unique");
+    }
+    assert_eq!(env.json(&["list"]).as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn indexes_are_reconciled_with_the_applied_schema() {
+    let env = Env::new();
+    env.edit_config(AREA, UNIQUE_AREA);
+    env.ok(&["list"]);
+    let conn = db::open(&env.db()).unwrap();
+    let version = || -> i64 {
+        conn.query_row("PRAGMA schema_version", [], |r| r.get(0))
+            .unwrap()
+    };
+    let before = version();
+    env.ok(&["list"]);
+    assert_eq!(version(), before);
+
+    // An older release can apply a schema without the option and leave the index behind.
+    conn.execute_batch(
+        "INSERT INTO events (event_id, kind, actor, ts, payload)
+         SELECT 'copy', kind, actor, ts, payload FROM events WHERE kind = 'config_updated';
+         CREATE INDEX \"field:9\" ON entities(title);
+         DROP TRIGGER \"unique:0:insert\";",
+    )
+    .unwrap();
+    env.ok(&["list"]);
+    assert_eq!(indexes(&env), ["rfc.area"]);
+    let count = "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'trigger'";
+    let triggers: i64 = conn.query_row(count, [], |r| r.get(0)).unwrap();
+    assert_eq!(triggers, 2);
+}

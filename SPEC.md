@@ -92,6 +92,8 @@ Field types: `string`, `int`, `float`, `bool`, `date` (YYYY-MM-DD), `enum` (with
 cannot be combined with `default`. `index: true` speeds up `--where` and view filters on the field when
 the type is given (`unique` implies it). Neither applies to lists. A config change that makes existing
 values collide is refused.
+The database itself enforces `unique`, so an older `rt` that does not know the option gets an error
+instead of replacing entities; indexes that no longer match the applied config are repaired on open.
 The config is validated on load (unknown type/state/workflow names, duplicate prefixes, unknown keys).
 
 ## Config change detection
