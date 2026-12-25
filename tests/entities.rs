@@ -164,6 +164,7 @@ fn field_types_are_checked() {
         ("parent=RFC-1", json!("RFC-1")),
         ("nums=1, 2", json!([1, 2])),
         ("nums=[3]", json!([3])),
+        ("nums= [4, 5] ", json!([4, 5])),
         ("needs=RFC-1", json!(["RFC-1"])),
     ] {
         let name = given.split('=').next().unwrap();
