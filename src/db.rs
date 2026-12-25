@@ -218,15 +218,23 @@ pub fn all(conn: &Connection) -> Result<Vec<Entity>> {
     matching(conn, None, None, &[])
 }
 
+/// A value to look up in an indexed field.
+pub struct FieldFilter<'a> {
+    pub name: &'a str,
+    pub value: Value,
+    /// Also match entities without a value, because the value is the field's default.
+    pub or_unset: bool,
+}
+
 /// Every entity of this type and state (`ready` includes `ready/*`), oldest first. Filtering here
 /// saves reading and parsing the others.
 ///
-/// `fields` are `(name, value)` pairs of indexed fields of `type_name`.
+/// `fields` are indexed fields of `type_name`.
 pub fn matching(
     conn: &Connection,
     type_name: Option<&str>,
     state: Option<&str>,
-    fields: &[(&str, Value)],
+    fields: &[FieldFilter],
 ) -> Result<Vec<Entity>> {
     let state = state.map(|s| s.strip_suffix("/*").unwrap_or(s));
     let mut conditions = vec![
@@ -237,8 +245,13 @@ pub fn matching(
     if let Some(name) = type_name {
         conditions.push(format!("type = {}", quote(name)));
     }
-    for (name, value) in fields {
-        conditions.push(field_condition(name, values.len() + 1));
+    for field in fields {
+        let condition = field_condition(field.name, values.len() + 1);
+        conditions.push(match type_name {
+            Some(type_name) if field.or_unset => or_unset(type_name, field.name, &condition),
+            _ => condition,
+        });
+        let value = &field.value;
         values.extend([Sql::Text(sql_kind(value).to_string()), sql_value(value)]);
     }
     conn.prepare(&format!(
@@ -287,6 +300,16 @@ fn sql_kind(value: &Value) -> &'static str {
 fn field_condition(name: &str, first: usize) -> String {
     let (kind, value) = field_exprs(name);
     format!("{kind} = ?{first} AND {value} = ?{}", first + 1)
+}
+
+/// Also match rows without a value. An `OR` would scan the type, so this is two index lookups.
+fn or_unset(type_name: &str, name: &str, condition: &str) -> String {
+    let (kind, value) = field_exprs(name);
+    let rows = format!(
+        "SELECT id FROM entities WHERE type = {} AND",
+        quote(type_name)
+    );
+    format!("id IN ({rows} {condition} UNION ALL {rows} {kind} IS NULL AND {value} IS NULL)")
 }
 
 /// How `json_extract` returns a stored value.
@@ -534,5 +557,21 @@ mod tests {
             .query_row(&sql, ["text", "cli"], |row| row.get(3))
             .unwrap();
         assert!(plan.contains("by_area"), "{plan}");
+
+        // Matching a default also finds the rows without a value, still through the index.
+        let sql = format!(
+            "EXPLAIN QUERY PLAN SELECT id FROM entities WHERE type = 'rfc' AND {}",
+            or_unset("rfc", "area", &field_condition("area", 1))
+        );
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(["text", "cli"], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let searches = plan
+            .iter()
+            .filter(|step| step.contains("by_area (<expr>=?"));
+        assert_eq!(searches.count(), 2, "{plan:?}");
     }
 }
