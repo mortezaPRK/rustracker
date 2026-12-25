@@ -20,7 +20,7 @@ use config::Config;
 pub struct Ctx {
     pub config: Config,
     pub conn: Connection,
-    pub schema_hash: String,
+    pub schema: schema::Change,
     pub actor: String,
     pub json: bool,
 }
@@ -55,12 +55,16 @@ pub fn run(cli: Cli) -> Result<()> {
         .or_else(|| std::env::var("USER").ok())
         .context("no actor: set `actor` in the config or pass --actor")?;
     let mut conn = db::open(&path)?;
-    let schema_hash = schema::sync(&mut conn, &config, &actor, cli.yes, json)?;
+    let change = schema::check(&conn, &config, cli.yes, json)?;
+    // `edit` and `move` apply it along with their own write, so a stale version changes nothing.
+    if !matches!(cli.command, Command::Edit(_) | Command::Move(_)) {
+        schema::apply(&mut conn, &config, &change, &actor)?;
+    }
 
     let ctx = &mut Ctx {
         config,
         conn,
-        schema_hash,
+        schema: change,
         actor,
         json,
     };
@@ -85,7 +89,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Diff(args) => history::diff(ctx, args),
         Command::Compact(args) => history::compact(ctx, args),
         Command::Rebuild => {
-            let tx = schema::write(&mut ctx.conn, &ctx.schema_hash)?;
+            let tx = schema::write(&mut ctx.conn, &ctx.schema.hash)?;
             let (events, entities) = db::rebuild(&tx)?;
             // The tables may have been recreated without their field indexes.
             db::sync_indexes(&tx, &ctx.config)?;
