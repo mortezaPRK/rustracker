@@ -694,3 +694,27 @@ fn a_stale_write_does_not_apply_a_config_change() {
     assert!(success && err.is_empty(), "{err}");
     assert_eq!(db::events(&conn, None).unwrap().len(), 5);
 }
+
+#[test]
+fn filters_match_values_stored_before_a_field_became_a_float() {
+    let env = Env::new();
+    env.edit_config(
+        "area: { type: string }",
+        "n: { type: int }, ns: { type: list<int> }",
+    );
+    env.ok(&[
+        "new", "rfc", "--title", "x", "--field", "n=3", "--field", "ns=3",
+    ]);
+    env.edit_config(
+        "n: { type: int }, ns: { type: list<int> }",
+        "n: { type: float }, ns: { type: list<float> }",
+    );
+    env.ok(&["list", "--yes"]);
+    for filter in ["n=3", "ns=3"] {
+        assert_eq!(
+            ids(&env.json(&["list", "--where", filter])),
+            ["RFC-1"],
+            "{filter}"
+        );
+    }
+}

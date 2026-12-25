@@ -61,7 +61,8 @@ impl Field {
     /// and a list matches when it contains every wanted item.
     pub fn matches(&self, value: Option<&Value>, wanted: &Value) -> Result<bool> {
         let value = match value {
-            Some(value) => value.clone(),
+            // Stored before the field's type changed, `3` of an int is `3.0` of a float.
+            Some(value) => self.check(value).unwrap_or_else(|_| value.clone()),
             None => self.default_value()?,
         };
         let wanted = self.parse(&to_text(wanted))?;
