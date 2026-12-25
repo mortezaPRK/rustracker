@@ -66,6 +66,8 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       VERSION: ${{ needs.prepare.outputs.version }}
+      # Without it, zig builds for a much newer macOS. Ignored on Linux.
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.target == 'x86_64-apple-darwin' && '10.12' || '11.0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -86,6 +88,23 @@ jobs:
           # Only the host architecture can be run here.
           if [ "$TARGET" = x86_64-unknown-linux-musl ]; then
             test "$("target/$TARGET/release/rt" --version)" = "rt $VERSION"
+          fi
+          if [[ "$TARGET" == *-apple-darwin ]]; then
+            python3 - "target/$TARGET/release/rt" "$MACOSX_DEPLOYMENT_TARGET" <<'EOF'
+          import struct, sys
+          data = open(sys.argv[1], "rb").read()
+          offset, found = 32, None
+          for _ in range(struct.unpack_from("<I", data, 16)[0]):
+              command, size = struct.unpack_from("<II", data, offset)
+              # LC_BUILD_VERSION and LC_VERSION_MIN_MACOSX
+              field = {0x32: 12, 0x24: 8}.get(command)
+              if field:
+                  v = struct.unpack_from("<I", data, offset + field)[0]
+                  found = f"{v >> 16}.{v >> 8 & 255}"
+              offset += size
+          if found != sys.argv[2]:
+              sys.exit(f"built for macOS {found}, not {sys.argv[2]}")
+          EOF
           fi
           tar -czf "rt-$TARGET.tar.gz" LICENSE -C "target/$TARGET/release" rt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
