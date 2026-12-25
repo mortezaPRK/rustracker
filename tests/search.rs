@@ -312,3 +312,32 @@ fn writes_by_an_older_release_do_not_cost_others_their_index() {
     assert_eq!(ids(&env, &["cherry", "--mode", "fts"]), ["ADR-3"]);
     assert_eq!(ids(&env, &["dog", "--mode", "fts"]), ["ADR-2"]);
 }
+
+#[test]
+fn switching_models_keeps_the_other_models_vectors() {
+    let env = seed();
+    fake_provider(&env, "[sh, fake.sh]");
+    env.ok(&["embed", "sync"]);
+    let local = env.dir.path().join("rustracker.yaml");
+    let config = "embeddings: { provider: command, command: [\"false\"], model: other }\n";
+    std::fs::write(&local, config).unwrap();
+    env.fail(&["embed", "sync"]);
+
+    fake_provider(&env, "[sh, fake.sh]");
+    assert_eq!(ids(&env, &["feline", "--mode", "vec"]), ["ADR-1", "ADR-2"]);
+    let out = env.json(&["embed", "sync"]);
+    assert_eq!(
+        (&out["embedded"], &out["unchanged"]),
+        (&json!(0), &json!(2))
+    );
+    // Vectors of content that is gone are removed for every model.
+    env.ok(&["embed", "disable", "ADR-2"]);
+    std::fs::write(
+        &local,
+        "embeddings: { provider: command, command: [\"true\"], model: other }\n",
+    )
+    .unwrap();
+    env.fail(&["embed", "sync"]);
+    fake_provider(&env, "[sh, fake.sh]");
+    assert_eq!(env.json(&["embed", "sync"])["embedded"], 0);
+}
