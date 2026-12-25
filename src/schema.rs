@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::Config;
 use crate::db;
-use crate::event::{Entity, Payload};
+use crate::event::{Entity, Payload, fold};
 
 /// Compare the config with the one last applied to the database, and apply it if allowed.
 pub fn sync(
@@ -43,7 +43,7 @@ pub fn sync(
         }
         let mut lines = Vec::new();
         diff("", old_schema, &schema, &mut lines);
-        lines.extend(incompatible(config, &db::all(conn)?));
+        lines.extend(incompatible(config, &entities(conn)?));
         // Checked again when indexing, but this one spares a prompt that could only fail.
         db::check_duplicates(conn, config)?;
         let summary = format!(
@@ -72,6 +72,12 @@ pub fn sync(
         current == previous,
         "config changed concurrently; rerun the command"
     );
+    // A new constraint must be checked against every entity, so restore the tables first. The old
+    // indexes go before that, as they may not allow what the history holds.
+    if !db::complete(&tx)? {
+        db::drop_indexes(&tx)?;
+        db::rebuild(&tx)?;
+    }
     db::append(
         &tx,
         actor,
@@ -137,6 +143,17 @@ fn diff(path: &str, old: &Value, new: &Value, out: &mut Vec<String>) {
         (Value::Null, _) => out.push(format!("  + {path}")),
         (_, Value::Null) => out.push(format!("  - {path}")),
         _ => out.push(format!("  ~ {path}: {old} -> {new}")),
+    }
+}
+
+/// Every entity, folded from the history if the read tables are missing some.
+fn entities(conn: &Connection) -> Result<Vec<Entity>> {
+    // One snapshot, so that the check and the read agree.
+    let tx = conn.unchecked_transaction()?;
+    if db::complete(&tx)? {
+        db::all(&tx)
+    } else {
+        Ok(fold(&db::events(&tx, None)?)?.into_values().collect())
     }
 }
 

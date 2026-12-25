@@ -216,3 +216,37 @@ fn indexes_are_reconciled_with_the_applied_schema() {
     let triggers: i64 = conn.query_row(count, [], |r| r.get(0)).unwrap();
     assert_eq!(triggers, 2);
 }
+
+#[test]
+fn constraints_are_checked_against_the_history() {
+    let env = Env::new();
+    env.ok(&rfc("a", "area=cli"));
+    env.ok(&rfc("b", "area=cli"));
+    let conn = db::open(&env.db()).unwrap();
+    conn.execute_batch("DELETE FROM entities;").unwrap();
+
+    env.edit_config(AREA, UNIQUE_AREA);
+    let err = env.fail(&["rebuild", "--yes"]);
+    assert!(err.contains("in RFC-1, RFC-2"), "{err}");
+    assert!(indexes(&env).is_empty());
+
+    env.edit_config(UNIQUE_AREA, AREA);
+    env.ok(&["rebuild"]);
+    env.ok(&env.current(&["edit", "RFC-2", "--field", "area=db"]));
+    conn.execute_batch("DELETE FROM entities WHERE id = 'RFC-1';")
+        .unwrap();
+
+    // Applying a constraint restores the tables, and nothing unique is written without them.
+    env.edit_config(AREA, UNIQUE_AREA);
+    env.ok(&["list", "--yes"]);
+    assert_eq!(ids(&env.json(&["list"])), ["RFC-1", "RFC-2"]);
+    conn.execute_batch("DELETE FROM entities WHERE id = 'RFC-1';")
+        .unwrap();
+    let err = env.fail(&rfc("c", "area=cli"));
+    assert!(err.contains("run `rt rebuild`"), "{err}");
+    env.ok(&["rebuild"]);
+    assert!(
+        env.fail(&rfc("c", "area=cli"))
+            .contains("RFC-1 already has")
+    );
+}

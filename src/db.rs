@@ -434,12 +434,17 @@ pub fn indexes_current(conn: &Connection, config: &Config) -> Result<bool> {
     Ok(have == want)
 }
 
-/// Make the field indexes and triggers match the config.
-pub fn sync_indexes(tx: &Transaction, config: &Config) -> Result<()> {
-    check_duplicates(tx, config)?;
+pub fn drop_indexes(tx: &Transaction) -> Result<()> {
     for (kind, name, _) in installed(tx)? {
         tx.execute_batch(&format!("DROP {kind} \"{}\"", name.replace('"', "\"\"")))?;
     }
+    Ok(())
+}
+
+/// Make the field indexes and triggers match the config.
+pub fn sync_indexes(tx: &Transaction, config: &Config) -> Result<()> {
+    check_duplicates(tx, config)?;
+    drop_indexes(tx)?;
     for object in field_objects(config) {
         tx.execute_batch(&object.sql)
             .with_context(|| format!("cannot create {} for {}", object.name, object.at))?;
@@ -484,6 +489,16 @@ fn save(tx: &Transaction, e: &Entity) -> Result<()> {
             .execute([&e.id, &link.rel, &link.dst])?;
     }
     search::index(tx, e)
+}
+
+/// Whether the read tables have a row for every entity in the history.
+pub fn complete(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM events WHERE kind IN ('entity_created', 'snapshot'))
+             <= (SELECT COUNT(*) FROM entities)",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 /// Recreate the read tables from events. Returns the number of events and entities.
