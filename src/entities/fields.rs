@@ -82,7 +82,7 @@ fn from_text(ty: &FieldType, text: &str) -> Value {
     let json = || serde_json::from_str(text).unwrap_or_else(|_| text.into());
     match ty {
         FieldType::Int | FieldType::Float | FieldType::Bool => json(),
-        FieldType::List(_) if text.starts_with('[') => json(),
+        FieldType::List(_) if text.trim_start().starts_with('[') => json(),
         FieldType::List(item) => text
             .split(',')
             .map(str::trim)
