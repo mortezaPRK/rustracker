@@ -353,9 +353,7 @@ pub fn check_duplicates(conn: &Connection, config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Make the field indexes match the config.
-pub fn sync_indexes(tx: &Transaction, config: &Config) -> Result<()> {
-    check_duplicates(tx, config)?;
+pub fn drop_indexes(tx: &Transaction) -> Result<()> {
     let old: Vec<String> = tx
         .prepare("SELECT name FROM sqlite_schema WHERE type = 'index' AND name GLOB 'field:*'")?
         .query_map([], |row| row.get(0))?
@@ -363,6 +361,13 @@ pub fn sync_indexes(tx: &Transaction, config: &Config) -> Result<()> {
     for name in old {
         tx.execute_batch(&format!("DROP INDEX \"{}\"", name.replace('"', "\"\"")))?;
     }
+    Ok(())
+}
+
+/// Make the field indexes match the config.
+pub fn sync_indexes(tx: &Transaction, config: &Config) -> Result<()> {
+    check_duplicates(tx, config)?;
+    drop_indexes(tx)?;
     let indexed = config.types.iter().flat_map(|(type_name, ty)| {
         let fields = ty.fields.iter().filter(|(_, f)| f.unique || f.index);
         fields.map(move |(name, field)| (type_name, name, field))
@@ -417,6 +422,16 @@ fn save(tx: &Transaction, e: &Entity) -> Result<()> {
             .execute([&e.id, &link.rel, &link.dst])?;
     }
     search::index(tx, e)
+}
+
+/// Whether the read tables have a row for every entity in the history.
+pub fn complete(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM events WHERE kind IN ('entity_created', 'snapshot'))
+             <= (SELECT COUNT(*) FROM entities)",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 /// Recreate the read tables from events. Returns the number of events and entities.

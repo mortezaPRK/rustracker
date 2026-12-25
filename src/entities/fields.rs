@@ -169,6 +169,11 @@ fn check_unique(
         if value.is_null() || !ty.fields.get(name).is_some_and(|f| f.unique) {
             continue;
         }
+        ensure!(
+            db::complete(conn)?,
+            "cannot check that `{name}` is unique: entities are missing from the read tables; \
+             run `rt rebuild`"
+        );
         if let Some(other) = db::holder(conn, type_name, name, value)?
             && id != Some(other.as_str())
         {
