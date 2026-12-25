@@ -744,3 +744,19 @@ fn state_names_with_a_nul_are_matched_whole() {
             .is_empty()
     );
 }
+
+#[test]
+fn inline_refs_to_ids_with_spaces() {
+    let env = Env::new();
+    env.edit_config("prefix: INB", "prefix: My ID");
+    assert_eq!(new(&env, "inbox", "one"), "My ID-1");
+    let body = "[[My ID-1]] [[My ID-x]] [[ -f x ]]";
+    let args = ["new", "rfc", "--title", "d", "--body", body, "--json"];
+    let (success, out, err) = env.run(&args, "");
+    assert!(success && err.is_empty(), "{err}");
+    let e: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        e["links"],
+        json!([{ "rel": "relates_to", "dst": "My ID-1" }])
+    );
+}

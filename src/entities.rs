@@ -426,6 +426,15 @@ fn add_link(
     Ok(())
 }
 
+/// Whether the text is a configured prefix and a number.
+fn is_id(config: &Config, text: &str) -> bool {
+    config.types.keys().any(|name| {
+        text.strip_prefix(&config.prefix_of(name))
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
 /// Link to every `[[ID]]` in the body. One that cannot be linked is only a warning,
 /// because the text may not be meant as a reference.
 fn link_inline_refs(
@@ -442,7 +451,10 @@ fn link_inline_refs(
         .split("[[")
         .skip(1)
         .filter_map(|rest| Some(rest.split_once("]]")?.0))
-        .filter(|target| !target.is_empty() && !target.contains(char::is_whitespace))
+        // Text with spaces, such as `[[ -f x ]]`, is only meant as a reference if it is an ID.
+        .filter(|target| {
+            !target.is_empty() && (!target.contains(char::is_whitespace) || is_id(config, target))
+        })
         .collect();
     for target in targets {
         match check_link(tx, config, id, rel, target) {
