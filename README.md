@@ -62,6 +62,15 @@ rt --config config.yaml --db tracker.db edit T-1 --version 2 --title 'Investigat
 
 If the entity has changed since, the command fails without writing anything, and `--json` adds `expected_version` and `current_version` to the error. Read the entity again, reconsider the change, and retry with the new version; do not just resend the old edit. For consecutive edits, use the version each one returns. Comments, links and embed settings need no version, but they can change it.
 
+To make several writes that succeed or fail together, pass them to `rt batch` on stdin, one JSON array of arguments per step. `$N` stands for the ID created by step `N`, counted from 0:
+
+```sh
+rt --config config.yaml --db tracker.db batch --json <<'EOF'
+["new", "ticket", "--title", "Add retry backoff"]
+["link", "$0", "blocks", "T-1"]
+EOF
+```
+
 ## Performance
 
 Measured 2026-12-25 on an Apple M2 Max (12 cores, 32 GB), macOS 27.2.1, Rust 1.100.1, release build. A time is one whole `rt --json` process, from start to exit, with the database already in the OS cache. Other builds ran on the machine for part of the time, so treat differences of a few milliseconds as noise; the 100k × 10 `rebuild` varied from 20 to 36 s between runs.

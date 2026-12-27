@@ -431,15 +431,27 @@ fn is_wanted(conn: &Connection, config: &Config, hash: &str) -> Result<bool> {
 
 pub fn embed_set(ctx: &mut Ctx, args: IdArgs, embed: bool) -> Result<()> {
     let tx = ctx.conn.transaction()?;
-    if db::load(&tx, &args.id)?.embed != Some(embed) {
-        db::append(&tx, &ctx.actor, Some(&args.id), Payload::EmbedSet { embed })?;
-    }
+    embed_set_in_tx(&tx, &ctx.actor, &args.id, embed)?;
     tx.commit()?;
-    let value = json!({ "id": args.id, "embed": embed });
-    emit(ctx.json, &value, || {
-        let state = if embed { "enabled" } else { "disabled" };
-        format!("{}: embedding {state}", args.id)
+    emit(ctx.json, &embed_value(&args.id, embed), || {
+        embed_line(&args.id, embed)
     })
+}
+
+pub(crate) fn embed_set_in_tx(tx: &Transaction, actor: &str, id: &str, embed: bool) -> Result<()> {
+    if db::load(tx, id)?.embed != Some(embed) {
+        db::append(tx, actor, Some(id), Payload::EmbedSet { embed })?;
+    }
+    Ok(())
+}
+
+pub(crate) fn embed_value(id: &str, embed: bool) -> Value {
+    json!({ "id": id, "embed": embed })
+}
+
+pub(crate) fn embed_line(id: &str, embed: bool) -> String {
+    let state = if embed { "enabled" } else { "disabled" };
+    format!("{id}: embedding {state}")
 }
 
 /// Vectors are only comparable with vectors stored under the same key.
