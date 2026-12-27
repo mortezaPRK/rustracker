@@ -64,6 +64,8 @@ pub enum Command {
     Compact(CompactArgs),
     /// Rebuild the read tables from events
     Rebuild,
+    /// Run write commands from stdin in one transaction
+    Batch,
 }
 
 #[derive(Subcommand)]
@@ -81,7 +83,7 @@ pub struct IdArgs {
     pub id: String,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(multiple = false)]
 pub struct BodyArgs {
     /// Body text

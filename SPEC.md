@@ -131,6 +131,7 @@ entity that stores it: the source, or for a symmetric relation the end that was 
 - `rt link <src> <rel> <dst>`, `rt unlink <src> <rel> <dst>`, `rt refs <id>` - relation from/to types enforced;
   symmetric relations are visible from both ends.
 - `rt comment <id> <text>`
+- `rt batch` - write commands from stdin in one transaction (see Batch).
 - `rt search <query> [--mode fts|vec|hybrid] [--type X] [--limit N]`
 - `rt embed sync | enable <id> | disable <id>`
 - `rt log [id]`, `rt diff <id> <seq1> <seq2>`
@@ -139,6 +140,27 @@ entity that stores it: the source, or for a symmetric relation the end that was 
 Views: `can_transition_to` keeps only entities whose transition and guards would succeed now.
 Entities of a type without a workflow have no state. A guard is only satisfied by a state that the
 linking entity's current workflow defines.
+
+## Batch
+`rt batch` reads steps from stdin, each a JSON array of the arguments of one command without global
+flags, given one after another or inside one array. Steps may be `new`, `edit`, `move`, `link`,
+`unlink`, `comment`, `embed enable` and `embed disable`. `--body-file -` is refused.
+All steps run in one `BEGIN IMMEDIATE` transaction: if one fails, nothing is written, including a
+config change.
+
+```sh
+rt --json batch <<'EOF'
+["move", "--version", "12", "T-1", "in_progress"]
+["new", "ticket", "--title", "Follow-up"]
+["link", "$1", "blocks", "T-1"]
+EOF
+```
+
+`$N` is the ID created by step N, counted from 0. It is replaced only where an entity ID is expected:
+ID arguments, `ref` and `list<ref>` field values, and `[[$N]]` in a body when `inline_refs` is set.
+
+With `--json`, success prints an array with each step's usual result. Failure prints
+`{"error", "step"}` on stderr, plus `expected_version` and `current_version` for a stale version.
 
 ## Search
 FTS5 over title, body, fields, comments. Vectors are opt-in per type (`embed: true`) or per entity (`embed_set`).

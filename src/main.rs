@@ -1,5 +1,5 @@
 use clap::{Parser, error::ErrorKind};
-use rustracker::{cli::Cli, entities::StaleVersion, run};
+use rustracker::{batch::BatchError, cli::Cli, entities::StaleVersion, run};
 
 fn main() {
     let cli = Cli::try_parse().unwrap_or_else(|err| usage_error(err));
@@ -7,7 +7,12 @@ fn main() {
     if let Err(err) = run(cli) {
         if json {
             let mut value = serde_json::json!({ "error": format!("{err:#}") });
-            if let Some(stale) = err.downcast_ref::<StaleVersion>() {
+            let mut cause = &err;
+            if let Some(batch) = err.downcast_ref::<BatchError>() {
+                value["step"] = batch.step.into();
+                cause = &batch.source;
+            }
+            if let Some(stale) = cause.downcast_ref::<StaleVersion>() {
                 value["expected_version"] = stale.expected.into();
                 value["current_version"] = stale.current.into();
             }

@@ -1,3 +1,4 @@
+pub mod batch;
 pub mod cli;
 pub mod config;
 pub mod db;
@@ -61,8 +62,11 @@ pub fn run(cli: Cli) -> Result<()> {
         .context("no actor: set `actor` in the config or pass --actor")?;
     let mut conn = db::open(&path)?;
     let change = schema::check(&conn, &config, cli.yes, json)?;
-    // `edit` and `move` apply it along with their own write, so a stale version changes nothing.
-    if !matches!(cli.command, Command::Edit(_) | Command::Move(_)) {
+    // `edit`, `move` and `batch` apply it along with their own write, so a failure changes nothing.
+    if !matches!(
+        cli.command,
+        Command::Edit(_) | Command::Move(_) | Command::Batch
+    ) {
         schema::apply(&mut conn, &config, &change, &actor)?;
     }
 
@@ -90,6 +94,7 @@ pub fn run(cli: Cli) -> Result<()> {
             EmbedCommand::Enable(args) => search::embed_set(ctx, args, true),
             EmbedCommand::Disable(args) => search::embed_set(ctx, args, false),
         },
+        Command::Batch => batch::run(ctx),
         Command::Log(args) => history::log(ctx, args),
         Command::Diff(args) => history::diff(ctx, args),
         Command::Compact(args) => history::compact(ctx, args),
