@@ -63,18 +63,19 @@ impl std::error::Error for StaleVersion {}
 pub fn new(ctx: &mut Ctx, mut args: NewArgs) -> Result<()> {
     let body = std::mem::take(&mut args.body).read()?.unwrap_or_default();
     let tx = schema::write(&mut ctx.conn, &ctx.schema.hash)?;
-    let id = new_in_tx(&tx, &ctx.config, &ctx.actor, args, body)?;
+    let (id, warnings) = new_in_tx(&tx, &ctx.config, &ctx.actor, args, body)?;
+    warn(&warnings);
     finish(tx, &ctx.config, &id, ctx.json)
 }
 
-/// Returns the new ID. The body is passed apart, so that reading it holds no lock.
+/// Returns the new ID and warnings. The body is passed apart, so that reading it holds no lock.
 pub(crate) fn new_in_tx(
     tx: &Transaction,
     config: &Config,
     actor: &str,
     args: NewArgs,
     body: String,
-) -> Result<String> {
+) -> Result<(String, Vec<String>)> {
     check_title(&args.title)?;
     let ty = config.entity_type(&args.type_name)?;
     let workflow = config.workflow_of(&args.type_name);
@@ -88,8 +89,8 @@ pub(crate) fn new_in_tx(
         created_at: args.created_at,
     };
     db::append(tx, actor, Some(&id), created)?;
-    link_inline_refs(tx, config, actor, &id, &body)?;
-    Ok(id)
+    let warnings = link_inline_refs(tx, config, actor, &id, &body)?;
+    Ok((id, warnings))
 }
 
 pub fn edit(ctx: &mut Ctx, mut args: EditArgs) -> Result<()> {
@@ -97,7 +98,7 @@ pub fn edit(ctx: &mut Ctx, mut args: EditArgs) -> Result<()> {
     check_edit(&args, body.as_deref())?;
     let tx = schema::begin(&mut ctx.conn, &ctx.config, &ctx.schema, &ctx.actor)?;
     let id = args.id.clone();
-    edit_in_tx(&tx, &ctx.config, &ctx.actor, args, body)?;
+    warn(&edit_in_tx(&tx, &ctx.config, &ctx.actor, args, body)?);
     finish(tx, &ctx.config, &id, ctx.json)
 }
 
@@ -115,7 +116,7 @@ pub(crate) fn edit_in_tx(
     actor: &str,
     args: EditArgs,
     body: Option<String>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     check_edit(&args, body.as_deref())?;
     let id = args.id.as_str();
     let entity = load_version(tx, id, args.version)?;
@@ -133,13 +134,20 @@ pub(crate) fn edit_in_tx(
             append(Payload::TitleUpdated { title })?;
         }
     }
+    let mut warnings = Vec::new();
     if let Some(body) = body {
         if body != entity.body {
             append(Payload::BodyUpdated { body: body.clone() })?;
         }
-        link_inline_refs(tx, config, actor, id, &body)?;
+        warnings = link_inline_refs(tx, config, actor, id, &body)?;
     }
-    Ok(())
+    Ok(warnings)
+}
+
+pub(crate) fn warn(warnings: &[String]) {
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+    }
 }
 
 pub fn move_state(ctx: &mut Ctx, args: MoveArgs) -> Result<()> {
@@ -507,16 +515,17 @@ fn is_id(config: &Config, text: &str) -> bool {
 }
 
 /// Link to every `[[ID]]` in the body. One that cannot be linked is only a warning,
-/// because the text may not be meant as a reference.
+/// because the text may not be meant as a reference. Returns the warnings.
 fn link_inline_refs(
     tx: &Transaction,
     config: &Config,
     actor: &str,
     id: &str,
     body: &str,
-) -> Result<()> {
+) -> Result<Vec<String>> {
+    let mut warnings = Vec::new();
     let Some(rel) = &config.inline_refs else {
-        return Ok(());
+        return Ok(warnings);
     };
     let targets: BTreeSet<_> = body
         .split("[[")
@@ -530,10 +539,10 @@ fn link_inline_refs(
     for target in targets {
         match check_link(tx, config, id, rel, target) {
             Ok((src, dst)) => add_link(tx, config, actor, &src, rel, &dst)?,
-            Err(err) => eprintln!("warning: [[{target}]] not linked: {err:#}"),
+            Err(err) => warnings.push(format!("[[{target}]] not linked: {err:#}")),
         }
     }
-    Ok(())
+    Ok(warnings)
 }
 
 fn refs_of(conn: &Connection, config: &Config, entity: &Entity) -> Result<Vec<Ref>> {

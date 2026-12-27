@@ -63,9 +63,9 @@ fn inline_references_name_the_new_entity() {
     let out = batch(
         &env,
         r#"[["new", "ticket", "--title", "a"],
-            ["new", "ticket", "--title", "b", "--body", "after [[$0]] for $0"]]"#,
+            ["new", "ticket", "--title", "b", "--body", "after [[$00]] for $0, not [[$9]] [[$x]]"]]"#,
     );
-    assert_eq!(out[1]["body"], "after [[T-1]] for $0");
+    assert_eq!(out[1]["body"], "after [[T-1]] for $0, not [[$9]] [[$x]]");
     assert_eq!(out[1]["links"][0]["dst"], "T-1");
 }
 
@@ -81,11 +81,13 @@ fn ref_fields_accept_back_references() {
         &env,
         r#"[["new", "ticket", "--title", "a"],
             ["new", "ticket", "--title", "b", "--field", "parent=$0", "--field", "tags=$0"],
-            ["new", "ticket", "--title", "c", "--field", "deps=$0, $1"]]"#,
+            ["new", "ticket", "--title", "c", "--field", "deps=$0, $1"],
+            ["new", "ticket", "--title", "d", "--field", "parent=$99", "--field", "parent=$0"]]"#,
     );
     assert_eq!(out[1]["fields"]["parent"], "T-1");
     assert_eq!(out[1]["fields"]["tags"], json!(["$0"]));
     assert_eq!(out[2]["fields"]["deps"], json!(["T-1", "T-2"]));
+    assert_eq!(out[3]["fields"]["parent"], "T-1");
 }
 
 #[test]
@@ -155,6 +157,29 @@ fn only_write_commands_are_steps() {
     }
     let (success, _, stderr) = env.run(&["batch"], "[\"new\"");
     assert!(!success && stderr.contains("not valid JSON"), "{stderr}");
+}
+
+#[test]
+fn bad_later_steps_are_reported_by_index() {
+    let env = Env::new();
+    let new = r#"["new", "ticket", "--title", "ok"]"#;
+    assert_eq!(rejected(&env, &format!("[{new}, null]"))["step"], 1);
+    assert_error(
+        &rejected(&env, &format!("{new}\n[\"new\"")),
+        1,
+        "not valid JSON",
+    );
+    assert!(rejected(&env, &format!("[{new}, nope]"))["step"].is_null());
+}
+
+#[test]
+fn a_failed_batch_prints_no_warnings() {
+    let env = Env::new();
+    let new = r#"["new", "ticket", "--title", "a", "--body", "[[T-9]]"]"#;
+    // `rejected` parses stderr as one JSON document.
+    rejected(&env, &format!("{new}\n[\"comment\", \"T-9\", \"x\"]"));
+    let (success, _, stderr) = env.run(&["batch"], new);
+    assert!(success && stderr.contains("warning: [[T-9]]"), "{stderr}");
 }
 
 #[test]

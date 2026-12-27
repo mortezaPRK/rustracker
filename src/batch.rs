@@ -1,5 +1,6 @@
 //! Runs several write commands in one transaction.
 
+use std::collections::BTreeSet;
 use std::io::Read;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -60,6 +61,14 @@ struct Done {
     text: String,
     /// The ID that `$N` stands for.
     created: Option<String>,
+    /// Printed only if the batch commits, so that a failure leaves one error on stderr.
+    warnings: Vec<String>,
+}
+
+/// A parsed step, with the body of `new` or `edit` already read.
+struct Prepared {
+    command: StepCommand,
+    body: Option<String>,
 }
 
 pub fn run(ctx: &mut Ctx) -> Result<()> {
@@ -67,7 +76,7 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
     std::io::stdin()
         .read_to_string(&mut input)
         .context("cannot read the batch from stdin")?;
-    // Everything is parsed before the write lock is taken.
+    // Everything is parsed, and body files are read, before the write lock is taken.
     let steps = split(&input)?
         .into_iter()
         .enumerate()
@@ -76,13 +85,16 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
 
     let tx = schema::begin(&mut ctx.conn, &ctx.config, &ctx.schema, &ctx.actor)?;
     let mut done: Vec<Done> = Vec::new();
-    for (step, command) in steps.into_iter().enumerate() {
+    for (step, prepared) in steps.into_iter().enumerate() {
         // Returning drops the transaction, which rolls every step back.
-        let result = execute(&tx, &ctx.config, &ctx.actor, command, &done)
+        let result = execute(&tx, &ctx.config, &ctx.actor, prepared, &done)
             .map_err(|source| BatchError { step, source })?;
         done.push(result);
     }
     tx.commit()?;
+    for result in &done {
+        entities::warn(&result.warnings);
+    }
 
     // Text output of an empty batch is nothing, not an empty line.
     if done.is_empty() && !ctx.json {
@@ -97,48 +109,65 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
 
 /// The input is either one array of steps, or one step after another.
 fn split(input: &str) -> Result<Vec<Value>> {
-    let mut values = serde_json::Deserializer::from_str(input)
-        .into_iter::<Value>()
-        .collect::<serde_json::Result<Vec<_>>>()
-        .context("the batch is not valid JSON")?;
+    // A syntax error inside one outer array cannot be attributed to a step.
+    let outer = input
+        .trim_start()
+        .strip_prefix('[')
+        .is_some_and(|rest| rest.trim_start().starts_with('['));
+    let mut values = Vec::new();
+    for value in serde_json::Deserializer::from_str(input).into_iter::<Value>() {
+        match value.context("the batch is not valid JSON") {
+            Ok(value) => values.push(value),
+            Err(source) if outer => return Err(source),
+            Err(source) => {
+                let step = values.len();
+                bail!(BatchError { step, source });
+            }
+        }
+    }
+    // Only the first member is checked, so that a bad later one is reported as its own step.
     if let [Value::Array(steps)] = values.as_mut_slice()
-        && steps.iter().all(Value::is_array)
+        && steps.first().is_none_or(Value::is_array)
     {
         return Ok(std::mem::take(steps));
     }
     Ok(values)
 }
 
-fn parse(args: Value) -> Result<StepCommand> {
+fn parse(args: Value) -> Result<Prepared> {
     let args: Vec<String> =
         serde_json::from_value(args).context("a step must be an array of strings")?;
-    let step = Step::try_parse_from(args).map_err(|err| {
+    let mut step = Step::try_parse_from(args).map_err(|err| {
         let text = err.render().to_string();
         anyhow!("{}", text.trim().trim_start_matches("error: "))
     })?;
-    let body = match &step.command {
-        StepCommand::New(args) => Some(&args.body),
-        StepCommand::Edit(args) => Some(&args.body),
+    let body = match &mut step.command {
+        StepCommand::New(args) => read(&mut args.body)?,
+        StepCommand::Edit(args) => read(&mut args.body)?,
         _ => None,
     };
-    ensure!(
-        !body.is_some_and(reads_stdin),
-        "`--body-file -` cannot be used in a batch, which is read from stdin"
-    );
-    Ok(step.command)
+    Ok(Prepared {
+        command: step.command,
+        body,
+    })
 }
 
-fn reads_stdin(body: &BodyArgs) -> bool {
-    body.body_file
-        .as_ref()
-        .is_some_and(|path| path.as_os_str() == "-")
+fn read(body: &mut BodyArgs) -> Result<Option<String>> {
+    ensure!(
+        !body
+            .body_file
+            .as_ref()
+            .is_some_and(|path| path.as_os_str() == "-"),
+        "`--body-file -` cannot be used in a batch, which is read from stdin"
+    );
+    std::mem::take(body).read()
 }
 
 fn execute(
     tx: &Transaction,
     config: &Config,
     actor: &str,
-    command: StepCommand,
+    Prepared { command, body }: Prepared,
     done: &[Done],
 ) -> Result<Done> {
     let entity = |id: &str, created: bool| -> Result<Done> {
@@ -147,20 +176,24 @@ fn execute(
             text: entities::entity_line(&entity),
             value: json!(entity),
             created: created.then(|| id.to_string()),
+            warnings: Vec::new(),
         })
     };
     let link = |verb, args: &LinkArgs| Done {
         value: entities::link_value(args),
         text: entities::link_line(verb, args),
         created: None,
+        warnings: Vec::new(),
     };
     match command {
         StepCommand::New(mut args) => {
             resolve_fields(config, &args.type_name, &mut args.fields, done)?;
-            let body = std::mem::take(&mut args.body).read()?.unwrap_or_default();
-            let body = resolve_body(config, body, done);
-            let id = entities::new_in_tx(tx, config, actor, args, body)?;
-            entity(&id, true)
+            let body = resolve_body(config, body.unwrap_or_default(), done);
+            let (id, warnings) = entities::new_in_tx(tx, config, actor, args, body)?;
+            Ok(Done {
+                warnings,
+                ..entity(&id, true)?
+            })
         }
         StepCommand::Edit(mut args) => {
             resolve(&mut args.id, done)?;
@@ -168,11 +201,13 @@ fn execute(
                 let type_name = db::load(tx, &args.id)?.type_name;
                 resolve_fields(config, &type_name, &mut args.fields, done)?;
             }
-            let body = std::mem::take(&mut args.body).read()?;
             let body = body.map(|body| resolve_body(config, body, done));
             let id = args.id.clone();
-            entities::edit_in_tx(tx, config, actor, args, body)?;
-            entity(&id, false)
+            let warnings = entities::edit_in_tx(tx, config, actor, args, body)?;
+            Ok(Done {
+                warnings,
+                ..entity(&id, false)?
+            })
         }
         StepCommand::Move(mut args) => {
             resolve(&mut args.id, done)?;
@@ -209,6 +244,7 @@ fn execute(
                 value: search::embed_value(&args.id, embed),
                 text: search::embed_line(&args.id, embed),
                 created: None,
+                warnings: Vec::new(),
             })
         }
     }
@@ -245,7 +281,12 @@ fn resolve_fields(
     let Some(ty) = config.types.get(type_name) else {
         return Ok(());
     };
-    for (name, text) in fields {
+    let mut seen = BTreeSet::new();
+    // Backwards: the last value given for a field wins, and the others are not looked at.
+    for (name, text) in fields.iter_mut().rev() {
+        if !seen.insert(name.as_str()) {
+            continue;
+        }
         let Some(field) = ty.fields.get(name) else {
             continue;
         };
@@ -278,15 +319,24 @@ fn resolve_value(value: &mut Value, done: &[Done]) -> Result<()> {
 
 /// Replace `[[$N]]` in a body, so that the stored text names the entity it links to. Anything
 /// that does not resolve is ordinary text.
-fn resolve_body(config: &Config, mut body: String, done: &[Done]) -> String {
-    if config.inline_refs.is_some() {
-        for (step, result) in done.iter().enumerate() {
-            if let Some(id) = &result.created {
-                body = body.replace(&format!("[[${step}]]"), &format!("[[{id}]]"));
-            }
-        }
+fn resolve_body(config: &Config, body: String, done: &[Done]) -> String {
+    if config.inline_refs.is_none() || !body.contains("[[$") {
+        return body;
     }
-    body
+    let mut parts = body.split("[[$");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let resolved = part.split_once("]]").and_then(|(n, rest)| {
+            let mut id = format!("${n}");
+            resolve(&mut id, done).ok()?;
+            (!id.starts_with('$')).then_some((id, rest))
+        });
+        out += &match resolved {
+            Some((id, rest)) => format!("[[{id}]]{rest}"),
+            None => format!("[[${part}"),
+        };
+    }
+    out
 }
 
 #[cfg(test)]
