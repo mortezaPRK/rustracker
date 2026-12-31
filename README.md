@@ -71,6 +71,13 @@ rt --config config.yaml --db tracker.db claim --type ticket \
 
 `rt move <id> <state> --from <states>` does the same for a known entity. Both exit with code 3 if another process got there first or nothing is eligible.
 
+For leases and heartbeats, `rt kv` stores JSON values that can expire:
+
+```sh
+rt --config config.yaml --db tracker.db kv set director '{"session":"abc"}' --ttl 5m --if-absent
+rt --config config.yaml --db tracker.db kv get director --json
+```
+
 To make several writes that succeed or fail together, pass them to `rt batch` on stdin, one JSON array of arguments per step. `$N` stands for the ID created by step `N`, counted from 0:
 
 ```sh

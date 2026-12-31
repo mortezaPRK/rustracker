@@ -13,7 +13,7 @@ use ulid::Ulid;
 
 use crate::config::Config;
 use crate::event::{Entity, Event, Payload, apply, fold};
-use crate::search;
+use crate::{kv, search};
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -63,6 +63,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     conn.set_transaction_behavior(TransactionBehavior::Immediate);
     conn.execute_batch(SCHEMA).with_context(at)?;
     conn.execute_batch(search::SCHEMA).with_context(at)?;
+    conn.execute_batch(kv::SCHEMA).with_context(at)?;
     search::migrate(&mut conn).with_context(at)?;
     Ok(conn)
 }

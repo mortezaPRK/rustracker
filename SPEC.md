@@ -121,7 +121,8 @@ additive or idempotent and need no version, but their events change it. A link's
 entity that stores it: the source, or for a symmetric relation the end that was linked first.
 
 A conflict exits with code 3 (other failures exit 1, usage errors 2), and `--json` adds
-`"code": "conflict"`, `expected_states` and, for `move`, `current_state` to the error.
+`"code": "conflict"` to the error, with `expected_states` and, for `move`, `current_state`, or for
+`kv set`, `key` and `current_value`.
 
 ## Commands
 - `rt init` - write the example global config if absent.
@@ -144,6 +145,8 @@ A conflict exits with code 3 (other failures exit 1, usage errors 2), and `--jso
 - `rt batch` - write commands from stdin in one transaction (see Batch).
 - `rt search <query> [--mode fts|vec|hybrid] [--type X] [--limit N]`
 - `rt embed sync | enable <id> | disable <id>`
+- `rt kv set <key> <json> [--ttl D] [--if-absent | --if-value JSON]`, `rt kv get <key>`,
+  `rt kv delete <key>`, `rt kv list [--prefix P]` (see Keys).
 - `rt log [id]`, `rt diff <id> <seq1> <seq2>`
 - `rt compact [--before <seq|date>] [--vacuum]`, `rt rebuild`
 
@@ -171,6 +174,15 @@ ID arguments, `ref` and `list<ref>` field values, and `[[$N]]` in a body when `i
 
 With `--json`, success prints an array with each step's usual result. Failure prints
 `{"error", "step"}` on stderr, plus `expected_version` and `current_version` for a stale version.
+
+## Keys
+`rt kv` holds operational metadata such as heartbeats and leases, in the same database but outside the
+events: there is no history, and rebuild and compaction leave it alone. It does not apply the config
+to the database. Values must be valid JSON. `--ttl` takes a duration such as `30s` or `1h30m`; an
+expired key is treated as absent. Setting a key without `--ttl` removes its expiry. `--if-absent` and
+`--if-value` check and write in one transaction, comparing values as JSON; failing is a conflict.
+With `--json`, `set` and `get` print `{"key", "value", "updated_at", "expires_at"}` and `list` an
+array of them. `get` of a missing key fails with exit code 1.
 
 ## Search
 FTS5 over title, body, fields, comments. Vectors are opt-in per type (`embed: true`) or per entity (`embed_set`).

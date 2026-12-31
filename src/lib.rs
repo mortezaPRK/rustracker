@@ -5,6 +5,7 @@ pub mod db;
 pub mod entities;
 pub mod event;
 pub mod history;
+pub mod kv;
 pub mod schema;
 pub mod search;
 
@@ -72,6 +73,10 @@ pub fn run(cli: Cli) -> Result<()> {
         .db
         .or_else(|| config.db.clone())
         .context("no database: set `db` in the config or pass --db")?;
+    // Keys are not events and do not depend on the schema, so neither an actor nor it matters.
+    if let Command::Kv { command } = cli.command {
+        return kv::run(&mut db::open(&path)?, command, json);
+    }
     let actor = cli
         .actor
         .or_else(|| config.actor.clone())
@@ -95,7 +100,7 @@ pub fn run(cli: Cli) -> Result<()> {
         json,
     };
     match cli.command {
-        Command::Init => unreachable!(),
+        Command::Init | Command::Kv { .. } => unreachable!(),
         Command::New(args) => entities::new(ctx, args),
         Command::Get(args) => entities::get(ctx, args),
         Command::List(args) => entities::list(ctx, args),
