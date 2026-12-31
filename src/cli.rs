@@ -68,6 +68,42 @@ pub enum Command {
     Rebuild,
     /// Run write commands from stdin in one transaction
     Batch,
+    /// Store JSON values such as heartbeats and leases
+    Kv {
+        #[command(subcommand)]
+        command: KvCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum KvCommand {
+    /// Set a key to a JSON value
+    Set(KvSetArgs),
+    /// Show a key
+    Get { key: String },
+    /// Remove a key
+    Delete { key: String },
+    /// List keys
+    List {
+        #[arg(long, default_value = "")]
+        prefix: String,
+    },
+}
+
+#[derive(Args)]
+pub struct KvSetArgs {
+    pub key: String,
+    #[arg(value_name = "JSON", value_parser = json_value, allow_hyphen_values = true)]
+    pub value: serde_json::Value,
+    /// Expire after this long, such as 30s or 1h30m
+    #[arg(long, value_name = "DURATION", value_parser = crate::kv::ttl)]
+    pub ttl: Option<jiff::SignedDuration>,
+    /// Only if the key does not exist; exit 3 otherwise
+    #[arg(long, conflicts_with = "if_value")]
+    pub if_absent: bool,
+    /// Only if the key has this value; exit 3 otherwise
+    #[arg(long, value_name = "JSON", value_parser = json_value, allow_hyphen_values = true)]
+    pub if_value: Option<serde_json::Value>,
 }
 
 #[derive(Subcommand)]
@@ -259,6 +295,10 @@ fn key_value(s: &str) -> Result<(String, String), String> {
     s.split_once('=')
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .ok_or_else(|| "expected KEY=VALUE".to_string())
+}
+
+fn json_value(s: &str) -> Result<serde_json::Value, String> {
+    serde_json::from_str(s).map_err(|err| format!("expected JSON: {err}"))
 }
 
 fn timestamp(s: &str) -> Result<String, String> {
