@@ -8,10 +8,11 @@ pub mod history;
 pub mod kv;
 pub mod schema;
 pub mod search;
+pub mod summary;
 
 use std::io::{ErrorKind, Write};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use serde::Serialize;
 
@@ -69,8 +70,13 @@ pub fn run(cli: Cli) -> Result<()> {
     }
 
     let config = config::load(cli.config.as_deref())?;
-    let path = cli
-        .db
+    let mut dbs = cli.db;
+    if let Command::Summary(args) = cli.command {
+        return summary::run(&config, dbs, args, json);
+    }
+    ensure!(dbs.len() <= 1, "only `summary` accepts several --db");
+    let path = dbs
+        .pop()
         .or_else(|| config.db.clone())
         .context("no database: set `db` in the config or pass --db")?;
     // Keys are not events and do not depend on the schema, so neither an actor nor it matters.
@@ -100,7 +106,7 @@ pub fn run(cli: Cli) -> Result<()> {
         json,
     };
     match cli.command {
-        Command::Init | Command::Kv { .. } => unreachable!(),
+        Command::Init | Command::Kv { .. } | Command::Summary(_) => unreachable!(),
         Command::New(args) => entities::new(ctx, args),
         Command::Get(args) => entities::get(ctx, args),
         Command::List(args) => entities::list(ctx, args),

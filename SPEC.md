@@ -147,6 +147,7 @@ A conflict exits with code 3 (other failures exit 1, usage errors 2), and `--jso
 - `rt embed sync | enable <id> | disable <id>`
 - `rt kv set <key> <json> [--ttl D] [--if-absent | --if-value JSON]`, `rt kv get <key>`,
   `rt kv delete <key>`, `rt kv list [--prefix P]` (see Keys).
+- `rt summary [--type X] [--group NAME=S[,S...]]... [--db-glob P]...` (see Summary).
 - `rt log [id]`, `rt diff <id> <seq1> <seq2>`
 - `rt compact [--before <seq|date>] [--vacuum]`, `rt rebuild`
 
@@ -183,6 +184,16 @@ expired key is treated as absent. Setting a key without `--ttl` removes its expi
 `--if-value` check and write in one transaction, comparing values as JSON; failing is a conflict.
 With `--json`, `set` and `get` print `{"key", "value", "updated_at", "expires_at"}` and `list` an
 array of them. `get` of a missing key fails with exit code 1.
+
+## Summary
+`rt summary` counts entities by state: `{"db", "total", "counts", "stateless"}`. Each `--group` adds
+`groups.NAME`, the `{id, type, title, state}` of the entities in any of its states. A group state
+matches as in `--state`, and `*/sub` matches that substate of any state. No state names are built in,
+and group states are not checked against the config, as databases may differ.
+
+Several `--db` (all before or all after `summary`) or any `--db-glob` print the combined `total`,
+`counts` and `stateless`, and a `databases` array with each result. Databases are opened read-only:
+nothing is created or migrated, and the config is not applied to them.
 
 ## Search
 FTS5 over title, body, fields, comments. Vectors are opt-in per type (`embed: true`) or per entity (`embed_set`).

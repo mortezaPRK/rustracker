@@ -14,9 +14,9 @@ pub struct Cli {
     /// Global config file [default: ~/.config/rustracker/config.yaml]
     #[arg(long, global = true, value_name = "PATH", env = "RUSTRACKER_CONFIG")]
     pub config: Option<PathBuf>,
-    /// Database file, overriding the config
+    /// Database file, overriding the config (`summary` accepts several, given together)
     #[arg(long, global = true, value_name = "PATH")]
-    pub db: Option<PathBuf>,
+    pub db: Vec<PathBuf>,
     /// Name recorded on events, overriding the config
     #[arg(long, global = true, value_name = "NAME")]
     pub actor: Option<String>,
@@ -58,6 +58,8 @@ pub enum Command {
         #[command(subcommand)]
         command: EmbedCommand,
     },
+    /// Count entities by state, without writing to the database
+    Summary(SummaryArgs),
     /// Show events
     Log(LogArgs),
     /// Compare an entity at two points in its history
@@ -270,6 +272,18 @@ pub struct SearchArgs {
 }
 
 #[derive(Args)]
+pub struct SummaryArgs {
+    #[arg(long = "type", value_name = "TYPE")]
+    pub type_name: Option<String>,
+    /// List the entities in these states under a name (repeatable)
+    #[arg(long = "group", value_name = "NAME=STATE[,STATE...]", value_parser = group)]
+    pub groups: Vec<(String, Vec<String>)>,
+    /// Summarize every database that matches (repeatable)
+    #[arg(long = "db-glob", value_name = "PATTERN")]
+    pub db_globs: Vec<String>,
+}
+
+#[derive(Args)]
 pub struct LogArgs {
     pub id: Option<String>,
 }
@@ -295,6 +309,16 @@ fn key_value(s: &str) -> Result<(String, String), String> {
     s.split_once('=')
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .ok_or_else(|| "expected KEY=VALUE".to_string())
+}
+
+fn group(s: &str) -> Result<(String, Vec<String>), String> {
+    match s.split_once('=') {
+        Some((name, states)) if !name.is_empty() && !states.is_empty() => Ok((
+            name.to_string(),
+            states.split(',').map(String::from).collect(),
+        )),
+        _ => Err("expected NAME=STATE[,STATE...]".to_string()),
+    }
 }
 
 fn json_value(s: &str) -> Result<serde_json::Value, String> {
