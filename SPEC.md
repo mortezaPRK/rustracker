@@ -120,6 +120,9 @@ it in the transaction that writes; if it is stale they change nothing and report
 additive or idempotent and need no version, but their events change it. A link's events belong to the
 entity that stores it: the source, or for a symmetric relation the end that was linked first.
 
+A conflict exits with code 3 (other failures exit 1, usage errors 2), and `--json` adds
+`"code": "conflict"`, `expected_states` and, for `move`, `current_state` to the error.
+
 ## Commands
 - `rt init` - write the example global config if absent.
 - `rt new <type> --title T [--field k=v]... [--body S | --body-file P] [--created-at TIME]` (`-` reads stdin)
@@ -130,6 +133,11 @@ entity that stores it: the source, or for a symmetric relation the end that was 
 - `rt move <id> <state> --version N` - checks transition and guards; errors say exactly which guard failed.
   With `--idempotent`, `--version` is optional, and an entity already in `<state>` is returned
   unchanged without an event. A given `--version` is still checked.
+  With `--from S[,S...]`, `--version` is optional, and the move happens only if the current state
+  matches one of them; otherwise it is a conflict. This also holds with `--idempotent`, so include
+  `<state>` in `--from` to let a retry succeed.
+- `rt claim --from S[,S...] --to S [--type X] [--where k=v]...` - in one transaction, move the oldest
+  entity that matches and can make the transition, guards included. If there is none, it is a conflict.
 - `rt link <src> <rel> <dst>`, `rt unlink <src> <rel> <dst>`, `rt refs <id>` - relation from/to types enforced;
   symmetric relations are visible from both ends.
 - `rt comment <id> <text>`

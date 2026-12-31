@@ -736,10 +736,10 @@ fn state_names_with_a_nul_are_matched_whole() {
     );
     new(&env, "rfc", "x");
     let conn = db::open(&env.db()).unwrap();
-    let found = db::matching(&conn, None, Some("queue\0a"), &[]).unwrap();
+    let found = db::matching(&conn, None, &["queue\0a"], &[]).unwrap();
     assert_eq!(found.len(), 1);
     assert!(
-        db::matching(&conn, None, Some("queue\0b"), &[])
+        db::matching(&conn, None, &["queue\0b"], &[])
             .unwrap()
             .is_empty()
     );
@@ -898,4 +898,95 @@ fn idempotent_move_can_be_repeated() {
     ]);
     assert!(err.contains("stale version"), "{err}");
     env.fail(&["move", "RFC-1", "deprecated"]);
+}
+
+#[test]
+fn move_from_is_a_compare_and_swap() {
+    let env = Env::new();
+    new(&env, "rfc", "a");
+    let args = ["move", "RFC-1", "accepted", "--from", "draft", "--json"];
+    let results: Vec<_> = std::thread::scope(|s| {
+        let spawned: Vec<_> = (0..4).map(|_| s.spawn(|| env.run(&args, ""))).collect();
+        spawned.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert_eq!(results.iter().filter(|r| r.0).count(), 1, "{results:?}");
+    for (_, _, stderr) in results.iter().filter(|r| !r.0) {
+        let error: Value = serde_json::from_str(stderr).unwrap();
+        assert_eq!(error["code"], "conflict");
+        assert_eq!(error["current_state"], "accepted");
+        assert_eq!(error["expected_states"], json!(["draft"]));
+    }
+    assert_eq!(exit_code(&env, &args), 3);
+    env.ok(&["move", "RFC-1", "deprecated", "--from", "draft,accepted"]);
+    let err = env.fail(&["move", "RFC-1", "draft", "--from", "nope"]);
+    assert!(err.contains("unknown state"), "{err}");
+}
+
+#[test]
+fn claim_hands_out_each_entity_once() {
+    let env = Env::new();
+    for title in ["blocked", "blocker", "free"] {
+        new(&env, "ticket", title);
+    }
+    for id in ["T-1", "T-2", "T-3"] {
+        env.ok(&["move", id, WORKABLE, "--from", "ready"]);
+    }
+    env.ok(&["link", "T-2", "blocks", "T-1"]);
+
+    let args = [
+        "claim",
+        "--type",
+        "ticket",
+        "--from",
+        WORKABLE,
+        "--to",
+        "in_progress",
+        "--json",
+    ];
+    let results: Vec<_> = std::thread::scope(|s| {
+        let spawned: Vec<_> = (0..4).map(|_| s.spawn(|| env.run(&args, ""))).collect();
+        spawned.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    let mut claimed: Vec<String> = results
+        .iter()
+        .filter(|r| r.0)
+        .map(|r| serde_json::from_str::<Value>(&r.1).unwrap()["id"].to_string())
+        .collect();
+    claimed.sort();
+    assert_eq!(claimed, ["\"T-2\"", "\"T-3\""], "{results:?}");
+    assert_eq!(exit_code(&env, &args), 3);
+    let err = env.fail(&["claim", "--from", WORKABLE, "--to", "nope"]);
+    assert!(err.contains("unknown state"), "{err}");
+}
+
+fn exit_code(env: &Env, args: &[&str]) -> i32 {
+    std::process::Command::new(env!("CARGO_BIN_EXE_rt"))
+        .args(args)
+        .current_dir(env.dir.path())
+        .env("HOME", env.dir.path())
+        .env_remove("RUSTRACKER_CONFIG")
+        .output()
+        .unwrap()
+        .status
+        .code()
+        .unwrap()
+}
+
+#[test]
+fn from_is_enforced_on_idempotent_moves() {
+    let env = Env::new();
+    new(&env, "rfc", "a");
+    env.ok(&[
+        "move",
+        "RFC-1",
+        "accepted",
+        "--from",
+        "draft",
+        "--idempotent",
+    ]);
+    let again = ["move", "RFC-1", "accepted", "--idempotent", "--from"];
+    assert_eq!(exit_code(&env, &[&again[..], &["draft"]].concat()), 3);
+    env.ok(&[&again[..], &["draft,accepted"]].concat());
+    let err = env.fail(&[&again[..], &["nope"]].concat());
+    assert!(err.contains("unknown state"), "{err}");
 }

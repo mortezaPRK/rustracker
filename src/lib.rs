@@ -26,6 +26,23 @@ pub struct Ctx {
     pub json: bool,
 }
 
+/// A precondition of a write did not hold, usually because another process got there first.
+/// `rt` exits with code 3.
+#[derive(Debug)]
+pub struct Conflict {
+    pub message: String,
+    /// Added to the `--json` error document.
+    pub details: serde_json::Value,
+}
+
+impl std::fmt::Display for Conflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Conflict {}
+
 /// Print a command's result to stdout: one JSON document with `--json`, otherwise text.
 /// Everything else (warnings, prompts, errors) goes to stderr.
 pub fn emit(json: bool, value: &impl Serialize, text: impl FnOnce() -> String) -> Result<()> {
@@ -62,10 +79,10 @@ pub fn run(cli: Cli) -> Result<()> {
         .context("no actor: set `actor` in the config or pass --actor")?;
     let mut conn = db::open(&path)?;
     let change = schema::check(&conn, &config, cli.yes, json)?;
-    // `edit`, `move` and `batch` apply it along with their own write, so a failure changes nothing.
+    // `edit`, `move`, `claim` and `batch` apply it along with their own write, so a failure changes nothing.
     if !matches!(
         cli.command,
-        Command::Edit(_) | Command::Move(_) | Command::Batch
+        Command::Edit(_) | Command::Move(_) | Command::Claim(_) | Command::Batch
     ) {
         schema::apply(&mut conn, &config, &change, &actor)?;
     }
@@ -84,6 +101,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::List(args) => entities::list(ctx, args),
         Command::Edit(args) => entities::edit(ctx, args),
         Command::Move(args) => entities::move_state(ctx, args),
+        Command::Claim(args) => entities::claim(ctx, args),
         Command::Link(args) => entities::link(ctx, args),
         Command::Unlink(args) => entities::unlink(ctx, args),
         Command::Refs(args) => entities::refs(ctx, args),

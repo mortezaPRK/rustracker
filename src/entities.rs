@@ -8,10 +8,12 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::cli::{CommentArgs, EditArgs, GetArgs, IdArgs, LinkArgs, ListArgs, MoveArgs, NewArgs};
-use crate::config::{Config, View};
+use crate::cli::{
+    ClaimArgs, CommentArgs, EditArgs, GetArgs, IdArgs, LinkArgs, ListArgs, MoveArgs, NewArgs,
+};
+use crate::config::{Config, View, state_matches};
 use crate::event::{Entity, Link, Payload};
-use crate::{Ctx, db, emit, schema};
+use crate::{Conflict, Ctx, db, emit, schema};
 
 pub use fields::{referenced, to_text};
 
@@ -167,6 +169,7 @@ pub(crate) fn move_in_tx(
         Some(version) => load_version(tx, &args.id, version)?,
         None => db::load(tx, &args.id)?,
     };
+    check_from(config, &entity, &args.from)?;
     if args.idempotent
         && entity.state.as_ref() == Some(&args.state)
         && config.has_state(&entity.type_name, &args.state)
@@ -182,6 +185,106 @@ pub(crate) fn move_in_tx(
     };
     db::append(tx, actor, Some(&args.id), moved)?;
     Ok(())
+}
+
+/// The `--from` precondition of `move`.
+fn check_from(config: &Config, entity: &Entity, from: &[String]) -> Result<()> {
+    // Without a workflow there is no state to compare; the move itself reports that.
+    let Some(workflow) = config.workflow_of(&entity.type_name) else {
+        return Ok(());
+    };
+    if from.is_empty() {
+        return Ok(());
+    }
+    let states = workflow.states();
+    for pattern in from {
+        ensure!(
+            states.iter().any(|s| state_matches(pattern, s)),
+            "unknown state `{pattern}` in --from (known: {})",
+            states.join(", ")
+        );
+    }
+    let current = entity.state.as_deref();
+    if current.is_some_and(|s| from.iter().any(|p| state_matches(p, s))) {
+        return Ok(());
+    }
+    bail!(Conflict {
+        message: format!(
+            "conflict: expected {} in {}, but it is {}; nothing was changed",
+            entity.id,
+            from.join(" or "),
+            current.map_or("in no state".to_string(), |s| format!("in `{s}`")),
+        ),
+        details: json!({ "expected_states": from, "current_state": current }),
+    })
+}
+
+/// Selecting and moving happen in one write transaction, so two callers never get the same entity.
+pub fn claim(ctx: &mut Ctx, args: ClaimArgs) -> Result<()> {
+    let config = &ctx.config;
+    let view = |state, filters| View {
+        type_name: args.type_name.clone(),
+        state,
+        filters,
+        can_transition_to: None,
+    };
+    // One view for each value, so that any `--from` matches but every `--where` must.
+    for pattern in &args.from {
+        config.validate_view(&view(Some(pattern.clone()), BTreeMap::new()))?;
+    }
+    let wheres: Vec<_> = args
+        .filters
+        .iter()
+        .map(|(name, value)| {
+            let filter = (name.clone(), value.clone().into());
+            view(None, BTreeMap::from([filter]))
+        })
+        .collect();
+    let mut views: Vec<_> = wheres.iter().collect();
+    for view in &views {
+        config.validate_view(view)?;
+    }
+    let of_type = view(None, BTreeMap::new());
+    config.validate_view(&of_type)?;
+    views.push(&of_type);
+    ensure!(
+        config
+            .types
+            .keys()
+            .filter(|name| args.type_name.as_ref().is_none_or(|t| t == *name))
+            .any(|name| config.has_state(name, &args.to)),
+        "unknown state `{}` in --to",
+        args.to
+    );
+
+    let type_name = args.type_name.as_deref();
+    let from: Vec<_> = args.from.iter().map(String::as_str).collect();
+    let indexed = indexed_filters(config, type_name, &views);
+    let tx = schema::begin(&mut ctx.conn, config, &ctx.schema, &ctx.actor)?;
+    'entities: for entity in db::matching(&tx, type_name, &from, &indexed)? {
+        for view in &views {
+            if !in_view(&tx, config, &entity, view)? {
+                continue 'entities;
+            }
+        }
+        if workflow::problem(&tx, config, &entity, &args.to)?.is_some() {
+            continue;
+        }
+        let moved = Payload::StateTransitioned {
+            from: entity.state,
+            to: args.to,
+        };
+        db::append(&tx, &ctx.actor, Some(&entity.id), moved)?;
+        return finish(tx, config, &entity.id, ctx.json);
+    }
+    bail!(Conflict {
+        message: format!(
+            "conflict: nothing in {} can move to `{}`",
+            args.from.join(" or "),
+            args.to
+        ),
+        details: json!({ "expected_states": args.from }),
+    })
 }
 
 pub fn comment(ctx: &mut Ctx, args: CommentArgs) -> Result<()> {
@@ -322,7 +425,7 @@ pub fn list(ctx: &mut Ctx, args: ListArgs) -> Result<()> {
     let indexed = indexed_filters(config, type_name, &views);
     let tx = read(&mut ctx.conn)?;
     let mut found = Vec::new();
-    'entities: for mut entity in db::matching(&tx, type_name, state, &indexed)? {
+    'entities: for mut entity in db::matching(&tx, type_name, state.as_slice(), &indexed)? {
         config.hide_stale_state(&mut entity);
         let kind = config.types.get(&entity.type_name).map(|t| t.kind);
         if args.kind.is_some() && args.kind != kind {

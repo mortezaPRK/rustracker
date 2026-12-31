@@ -41,6 +41,8 @@ pub enum Command {
     Edit(EditArgs),
     /// Move an entity to another state
     Move(MoveArgs),
+    /// Move the oldest eligible entity and return it
+    Claim(ClaimArgs),
     /// Link two entities
     Link(LinkArgs),
     /// Remove a link
@@ -173,11 +175,29 @@ pub struct MoveArgs {
     pub id: String,
     pub state: String,
     /// The version you read; fails if the entity has changed since
-    #[arg(long, value_name = "N", required_unless_present = "idempotent")]
+    #[arg(long, value_name = "N", required_unless_present_any = ["idempotent", "from"])]
     pub version: Option<i64>,
     /// Succeed without writing if the entity is already in the state
     #[arg(long)]
     pub idempotent: bool,
+    /// Only move from one of these states (comma-separated); exit 3 otherwise
+    #[arg(long, value_name = "STATE", value_delimiter = ',')]
+    pub from: Vec<String>,
+}
+
+#[derive(Args)]
+pub struct ClaimArgs {
+    #[arg(long = "type", value_name = "TYPE")]
+    pub type_name: Option<String>,
+    /// States to claim from (comma-separated)
+    #[arg(long, value_name = "STATE", value_delimiter = ',', required = true)]
+    pub from: Vec<String>,
+    /// State to move the claimed entity to
+    #[arg(long, value_name = "STATE")]
+    pub to: String,
+    /// Match a field value (repeatable)
+    #[arg(long = "where", value_name = "KEY=VALUE", value_parser = key_value)]
+    pub filters: Vec<(String, String)>,
 }
 
 #[derive(Args)]
