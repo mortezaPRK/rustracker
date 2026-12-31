@@ -60,7 +60,7 @@ rt --config config.yaml --db tracker.db get T-1 --json   # "version": 2
 rt --config config.yaml --db tracker.db edit T-1 --version 2 --title 'Investigate retry limits' --json
 ```
 
-If the entity has changed since, the command fails without writing anything, and `--json` adds `expected_version` and `current_version` to the error. Read the entity again, reconsider the change, and retry with the new version; do not just resend the old edit. For consecutive edits, use the version each one returns. Comments, links and embed settings need no version, but they can change it.
+If the entity has changed since, the command fails without writing anything, and `--json` adds `expected_version` and `current_version` to the error. Read the entity again, reconsider the change, and retry with the new version; do not just resend the old edit. For consecutive edits, use the version each one returns. Comments, links and embed settings need no version, but they can change it. A step that may be retried can use `rt move <id> <state> --idempotent`, which needs no version and does nothing if the entity is already there.
 
 To make several writes that succeed or fail together, pass them to `rt batch` on stdin, one JSON array of arguments per step. `$N` stands for the ID created by step `N`, counted from 0:
 

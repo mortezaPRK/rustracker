@@ -872,3 +872,30 @@ fn new_rejects_invalid_created_at_without_creating_a_record() {
     assert_eq!(env.json(&["list"]), json!([]));
     assert_eq!(env.json(&["log"]).as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn idempotent_move_can_be_repeated() {
+    let env = common::Env::new();
+    env.ok(&["new", "rfc", "--title", "a"]);
+    let moved = env.json(&["move", "RFC-1", "accepted", "--idempotent"]);
+    assert_eq!(moved["state"], "accepted");
+    let events = env.json(&["log", "RFC-1"]);
+    let again = env.json(&["move", "RFC-1", "accepted", "--idempotent"]);
+    assert_eq!(again, moved);
+    assert_eq!(env.json(&["log", "RFC-1"]), events);
+
+    let err = env.fail(&["move", "RFC-1", "draft", "--idempotent"]);
+    assert!(err.contains("no transition"), "{err}");
+    let err = env.fail(&["move", "RFC-1", "nope", "--idempotent"]);
+    assert!(err.contains("unknown state"), "{err}");
+    let err = env.fail(&[
+        "move",
+        "RFC-1",
+        "accepted",
+        "--idempotent",
+        "--version",
+        "1",
+    ]);
+    assert!(err.contains("stale version"), "{err}");
+    env.fail(&["move", "RFC-1", "deprecated"]);
+}

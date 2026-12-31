@@ -173,8 +173,11 @@ pub struct MoveArgs {
     pub id: String,
     pub state: String,
     /// The version you read; fails if the entity has changed since
-    #[arg(long, value_name = "N")]
-    pub version: i64,
+    #[arg(long, value_name = "N", required_unless_present = "idempotent")]
+    pub version: Option<i64>,
+    /// Succeed without writing if the entity is already in the state
+    #[arg(long)]
+    pub idempotent: bool,
 }
 
 #[derive(Args)]
