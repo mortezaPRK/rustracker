@@ -55,3 +55,38 @@ fn combines_databases_without_writing() {
     let err = env.fail(&["list", "--db", "a.db", "--db", "b.db"]);
     assert!(err.contains("several --db"), "{err}");
 }
+
+#[test]
+fn uses_the_config_of_each_database() {
+    let env = Env::new();
+    env.ok(&["--db", "a.db", "new", "rfc", "--title", "a"]);
+    // The caller's config now knows neither the workflow nor, under this name, the type.
+    env.edit_config("prefix: RFC, workflow: doc_review,", "prefix: RFC,");
+    let kept = env.json(&["summary", "--db", "a.db"]);
+    assert_eq!(kept["counts"]["draft"], 1);
+    env.edit_config("  inbox:\n    kind", "  note:\n    kind");
+    env.edit_config(
+        "from: [ticket, rfc, prd, adr, retro, inbox]",
+        "from: [ticket]",
+    );
+    env.edit_config("to: [ticket, rfc, prd, adr, retro, inbox]", "to: [ticket]");
+    env.edit_config(
+        "  open_inbox: { type: inbox, where: { archived: false } }\n",
+        "",
+    );
+    assert_eq!(
+        env.json(&["summary", "--db", "a.db", "--type", "inbox"])["total"],
+        0
+    );
+    env.fail(&["summary", "--db", "a.db", "--type", "nope"]);
+}
+
+#[test]
+fn counts_a_database_once() {
+    let env = Env::new();
+    env.ok(&["--db", "a.db", "new", "ticket", "--title", "a"]);
+    let full = env.dir.path().join("a.db");
+    let full = full.to_str().unwrap();
+    let both = env.json(&["summary", "--db", full, "--db-glob", "*.db"]);
+    assert_eq!(both["total"], 1);
+}

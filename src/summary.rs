@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::cli::SummaryArgs;
 use crate::config::{Config, state_matches};
-use crate::{db, emit};
+use crate::{db, emit, schema};
 
 #[derive(Serialize)]
 struct Item {
@@ -39,9 +39,6 @@ struct Database {
 }
 
 pub fn run(config: &Config, dbs: Vec<PathBuf>, args: SummaryArgs, json: bool) -> Result<()> {
-    if let Some(name) = &args.type_name {
-        config.entity_type(name)?;
-    }
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (name, patterns) in args.groups {
         groups.entry(name).or_default().extend(patterns);
@@ -60,15 +57,24 @@ pub fn run(config: &Config, dbs: Vec<PathBuf>, args: SummaryArgs, json: bool) ->
         paths.insert(path.context("no database: set `db` in the config or pass --db")?);
     }
     ensure!(!paths.is_empty(), "no database matches --db-glob");
+    // One file may be named in several ways. A missing one is reported when it is opened.
+    let mut seen = BTreeSet::new();
+    paths.retain(|path| seen.insert(path.canonicalize().unwrap_or_else(|_| path.clone())));
 
+    let type_name = args.type_name.as_deref();
+    let mut known_type = type_name.is_none();
     let databases = paths
         .into_iter()
         .map(|path| {
-            let summary = summarize(config, &path, args.type_name.as_deref(), &groups)
+            let (summary, known) = summarize(&path, type_name, &groups)
                 .with_context(|| format!("cannot summarize {}", path.display()))?;
+            known_type |= known;
             Ok(Database { db: path, summary })
         })
         .collect::<Result<Vec<_>>>()?;
+    if let Some(name) = type_name {
+        ensure!(known_type, "no database has a type `{name}`");
+    }
 
     if !many {
         let database = &databases[0];
@@ -97,12 +103,12 @@ pub fn run(config: &Config, dbs: Vec<PathBuf>, args: SummaryArgs, json: bool) ->
     })
 }
 
+/// Also returns whether the database knows the type.
 fn summarize(
-    config: &Config,
     path: &Path,
     type_name: Option<&str>,
     groups: &BTreeMap<String, Vec<String>>,
-) -> Result<Summary> {
+) -> Result<(Summary, bool)> {
     let mut conn = db::open_read_only(path)?;
     // One snapshot, so that the counts and the groups agree.
     let tx = conn.transaction()?;
@@ -113,23 +119,25 @@ fn summarize(
             .collect(),
         ..Summary::default()
     };
-    count(config, &tx, type_name, &mut summary)?;
+    // The database's own config, which may differ from the caller's.
+    let types = schema::applied(&tx)?.map_or(Value::Null, |(_, mut s)| s["types"].take());
+    count(&types, &tx, type_name, &mut summary)?;
     if !groups.is_empty() {
-        collect(config, &tx, type_name, groups, &mut summary)?;
+        collect(&types, &tx, type_name, groups, &mut summary)?;
     }
-    Ok(summary)
+    let known = summary.total > 0 || type_name.is_some_and(|name| types.get(name).is_some());
+    Ok((summary, known))
 }
 
 /// A type that no longer has a workflow has no state, whatever its history says.
-fn has_states(config: &Config, type_name: &str) -> bool {
-    config
-        .types
+fn has_states(types: &Value, type_name: &str) -> bool {
+    types
         .get(type_name)
-        .is_none_or(|t| t.workflow.is_some())
+        .is_none_or(|t| !t["workflow"].is_null())
 }
 
 fn count(
-    config: &Config,
+    types: &Value,
     conn: &Connection,
     type_name: Option<&str>,
     summary: &mut Summary,
@@ -143,7 +151,7 @@ fn count(
         let (name, state): (String, Option<String>) = (row.get(0)?, row.get(1)?);
         let n = row.get::<_, i64>(2)? as u64;
         summary.total += n;
-        match state.filter(|_| has_states(config, &name)) {
+        match state.filter(|_| has_states(types, &name)) {
             Some(state) => *summary.counts.entry(state).or_default() += n,
             None => summary.stateless += n,
         }
@@ -152,7 +160,7 @@ fn count(
 }
 
 fn collect(
-    config: &Config,
+    types: &Value,
     conn: &Connection,
     type_name: Option<&str>,
     groups: &BTreeMap<String, Vec<String>>,
@@ -167,7 +175,7 @@ fn collect(
     while let Some(row) = rows.next()? {
         let (id, name, title, state): (String, String, String, String) =
             (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
-        if !has_states(config, &name) {
+        if !has_states(types, &name) {
             continue;
         }
         for (group, patterns) in groups {

@@ -147,7 +147,7 @@ pub fn write<'a>(conn: &'a mut Connection, hash: &str) -> Result<Transaction<'a>
     Ok(tx)
 }
 
-fn applied(conn: &Connection) -> Result<Option<(String, Value)>> {
+pub(crate) fn applied(conn: &Connection) -> Result<Option<(String, Value)>> {
     let payload: Option<String> = conn
         .query_row(
             "SELECT payload FROM events WHERE kind = 'config_updated' ORDER BY seq DESC LIMIT 1",

@@ -189,7 +189,9 @@ array of them. `get` of a missing key fails with exit code 1.
 `rt summary` counts entities by state: `{"db", "total", "counts", "stateless"}`. Each `--group` adds
 `groups.NAME`, the `{id, type, title, state}` of the entities in any of its states. A group state
 matches as in `--state`, and `*/sub` matches that substate of any state. No state names are built in,
-and group states are not checked against the config, as databases may differ.
+and group states are not checked against the config, as databases may differ. Which types have states,
+and which types exist for `--type`, come from the config applied to each database, not the caller's.
+A database named more than once is counted once.
 
 Several `--db` (all before or all after `summary`) or any `--db-glob` print the combined `total`,
 `counts` and `stateless`, and a `databases` array with each result. Databases are opened read-only:
