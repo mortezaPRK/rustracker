@@ -214,7 +214,7 @@ pub fn load(conn: &Connection, id: &str) -> Result<Entity> {
 
 /// Every entity, oldest first.
 pub fn all(conn: &Connection) -> Result<Vec<Entity>> {
-    matching(conn, None, None, &[])
+    matching(conn, None, &[], &[])
 }
 
 /// A value to look up in an indexed field.
@@ -225,22 +225,31 @@ pub struct FieldFilter<'a> {
     pub or_unset: bool,
 }
 
-/// Every entity of this type and state (`ready` includes `ready/*`), oldest first. Filtering here
+/// Every entity of this type in any of the states (`ready` includes `ready/*`), oldest first. Filtering here
 /// saves reading and parsing the others.
 ///
 /// `fields` are indexed fields of `type_name`.
 pub fn matching(
     conn: &Connection,
     type_name: Option<&str>,
-    state: Option<&str>,
+    states: &[&str],
     fields: &[FieldFilter],
 ) -> Result<Vec<Entity>> {
-    let state = state.map(|s| s.strip_suffix("/*").unwrap_or(s));
-    let mut conditions = vec![
-        // A range, because `length` stops at a NUL. '0' follows '/'.
-        "(?1 IS NULL OR state = ?1 OR state >= ?1 || '/' AND state < ?1 || '0')".to_string(),
-    ];
-    let mut values = vec![state.map_or(Sql::Null, |s| Sql::Text(s.to_string()))];
+    let mut conditions = vec!["TRUE".to_string()];
+    let mut values = Vec::new();
+    let in_states: Vec<_> = states
+        .iter()
+        .map(|state| {
+            let state = state.strip_suffix("/*").unwrap_or(state);
+            values.push(Sql::Text(state.to_string()));
+            let n = values.len();
+            // A range, because `length` stops at a NUL. '0' follows '/'.
+            format!("state = ?{n} OR state >= ?{n} || '/' AND state < ?{n} || '0'")
+        })
+        .collect();
+    if !in_states.is_empty() {
+        conditions.push(format!("({})", in_states.join(" OR ")));
+    }
     // SQLite only uses a partial index if the query repeats its condition literally.
     if let Some(name) = type_name {
         conditions.push(format!("type = {}", quote(name)));

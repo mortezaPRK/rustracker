@@ -736,10 +736,10 @@ fn state_names_with_a_nul_are_matched_whole() {
     );
     new(&env, "rfc", "x");
     let conn = db::open(&env.db()).unwrap();
-    let found = db::matching(&conn, None, Some("queue\0a"), &[]).unwrap();
+    let found = db::matching(&conn, None, &["queue\0a"], &[]).unwrap();
     assert_eq!(found.len(), 1);
     assert!(
-        db::matching(&conn, None, Some("queue\0b"), &[])
+        db::matching(&conn, None, &["queue\0b"], &[])
             .unwrap()
             .is_empty()
     );
@@ -970,4 +970,23 @@ fn exit_code(env: &Env, args: &[&str]) -> i32 {
         .status
         .code()
         .unwrap()
+}
+
+#[test]
+fn from_is_enforced_on_idempotent_moves() {
+    let env = Env::new();
+    new(&env, "rfc", "a");
+    env.ok(&[
+        "move",
+        "RFC-1",
+        "accepted",
+        "--from",
+        "draft",
+        "--idempotent",
+    ]);
+    let again = ["move", "RFC-1", "accepted", "--idempotent", "--from"];
+    assert_eq!(exit_code(&env, &[&again[..], &["draft"]].concat()), 3);
+    env.ok(&[&again[..], &["draft,accepted"]].concat());
+    let err = env.fail(&[&again[..], &["nope"]].concat());
+    assert!(err.contains("unknown state"), "{err}");
 }

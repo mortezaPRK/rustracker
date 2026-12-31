@@ -169,13 +169,13 @@ pub(crate) fn move_in_tx(
         Some(version) => load_version(tx, &args.id, version)?,
         None => db::load(tx, &args.id)?,
     };
+    check_from(config, &entity, &args.from)?;
     if args.idempotent
         && entity.state.as_ref() == Some(&args.state)
         && config.has_state(&entity.type_name, &args.state)
     {
         return Ok(());
     }
-    check_from(config, &entity, &args.from)?;
     if let Some(problem) = workflow::problem(tx, config, &entity, &args.state)? {
         bail!("cannot move {} to `{}`: {problem}", args.id, args.state);
     }
@@ -258,17 +258,10 @@ pub fn claim(ctx: &mut Ctx, args: ClaimArgs) -> Result<()> {
     );
 
     let type_name = args.type_name.as_deref();
-    let state = match args.from.as_slice() {
-        [only] => Some(only.as_str()),
-        _ => None,
-    };
+    let from: Vec<_> = args.from.iter().map(String::as_str).collect();
     let indexed = indexed_filters(config, type_name, &views);
     let tx = schema::begin(&mut ctx.conn, config, &ctx.schema, &ctx.actor)?;
-    'entities: for entity in db::matching(&tx, type_name, state, &indexed)? {
-        let from = entity.state.as_deref();
-        if !from.is_some_and(|s| args.from.iter().any(|p| state_matches(p, s))) {
-            continue;
-        }
+    'entities: for entity in db::matching(&tx, type_name, &from, &indexed)? {
         for view in &views {
             if !in_view(&tx, config, &entity, view)? {
                 continue 'entities;
@@ -432,7 +425,7 @@ pub fn list(ctx: &mut Ctx, args: ListArgs) -> Result<()> {
     let indexed = indexed_filters(config, type_name, &views);
     let tx = read(&mut ctx.conn)?;
     let mut found = Vec::new();
-    'entities: for mut entity in db::matching(&tx, type_name, state, &indexed)? {
+    'entities: for mut entity in db::matching(&tx, type_name, state.as_slice(), &indexed)? {
         config.hide_stale_state(&mut entity);
         let kind = config.types.get(&entity.type_name).map(|t| t.kind);
         if args.kind.is_some() && args.kind != kind {
