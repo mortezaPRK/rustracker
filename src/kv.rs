@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS kv (
     updated_at TEXT NOT NULL,
     expires_at TEXT
 );
+CREATE INDEX IF NOT EXISTS kv_expires ON kv(expires_at) WHERE expires_at IS NOT NULL;
 ";
 
 /// Timestamps have a fixed width, so they compare as text.
@@ -93,7 +94,7 @@ fn set(conn: &mut Connection, args: KvSetArgs) -> Result<Entry> {
         }
     }
 
-    tx.execute(&format!("DELETE FROM kv WHERE NOT {LIVE}"), [&updated_at])?;
+    tx.execute("DELETE FROM kv WHERE expires_at <= ?1", [&updated_at])?;
     tx.execute(
         "INSERT OR REPLACE INTO kv (key, value, updated_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
         params![key, value.to_string(), updated_at, expires_at],

@@ -49,8 +49,9 @@ fn conditional_sets_conflict() {
 #[test]
 fn expired_keys_are_absent() {
     let env = Env::new();
-    env.ok(&["kv", "set", "beat", "1", "--ttl", "1ms"]);
+    // A later `set` would delete the expired row, hiding a filter that does not work.
     env.ok(&["kv", "set", "held", "1", "--ttl", "1h"]);
+    env.ok(&["kv", "set", "beat", "1", "--ttl", "1ms"]);
     std::thread::sleep(std::time::Duration::from_millis(20));
     env.fail(&["kv", "get", "beat"]);
     let keys = env.json(&["kv", "list"]);
