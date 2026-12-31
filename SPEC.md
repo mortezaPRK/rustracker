@@ -128,6 +128,8 @@ entity that stores it: the source, or for a symmetric relation the end that was 
   `--state ready` matches all `ready/*`.
 - `rt edit <id> --version N [--title T] [--field k=v]... [--body S | --body-file P]`
 - `rt move <id> <state> --version N` - checks transition and guards; errors say exactly which guard failed.
+  With `--idempotent`, `--version` is optional, and an entity already in `<state>` is returned
+  unchanged without an event. A given `--version` is still checked.
 - `rt link <src> <rel> <dst>`, `rt unlink <src> <rel> <dst>`, `rt refs <id>` - relation from/to types enforced;
   symmetric relations are visible from both ends.
 - `rt comment <id> <text>`

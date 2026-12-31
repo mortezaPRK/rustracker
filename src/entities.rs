@@ -163,7 +163,16 @@ pub(crate) fn move_in_tx(
     actor: &str,
     args: MoveArgs,
 ) -> Result<()> {
-    let entity = load_version(tx, &args.id, args.version)?;
+    let entity = match args.version {
+        Some(version) => load_version(tx, &args.id, version)?,
+        None => db::load(tx, &args.id)?,
+    };
+    if args.idempotent
+        && entity.state.as_ref() == Some(&args.state)
+        && config.has_state(&entity.type_name, &args.state)
+    {
+        return Ok(());
+    }
     if let Some(problem) = workflow::problem(tx, config, &entity, &args.state)? {
         bail!("cannot move {} to `{}`: {problem}", args.id, args.state);
     }
