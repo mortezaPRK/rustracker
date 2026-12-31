@@ -5,8 +5,8 @@ use anyhow::{Context, Result, ensure};
 use jiff::Timestamp;
 use rusqlite::types::Value as Sql;
 use rusqlite::{
-    Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params,
-    params_from_iter,
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
+    params, params_from_iter,
 };
 use serde_json::{Value, json};
 use ulid::Ulid;
@@ -65,6 +65,14 @@ pub fn open(path: &Path) -> Result<Connection> {
     conn.execute_batch(search::SCHEMA).with_context(at)?;
     conn.execute_batch(kv::SCHEMA).with_context(at)?;
     search::migrate(&mut conn).with_context(at)?;
+    Ok(conn)
+}
+
+/// For reading only: nothing is created or migrated.
+pub fn open_read_only(path: &Path) -> Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     Ok(conn)
 }
 

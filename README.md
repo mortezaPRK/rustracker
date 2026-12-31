@@ -78,6 +78,13 @@ rt --config config.yaml --db tracker.db kv set director '{"session":"abc"}' --tt
 rt --config config.yaml --db tracker.db kv get director --json
 ```
 
+For dashboards, `rt summary` counts entities by state across one or more databases without writing to them. Name your own groups of states to list their entities:
+
+```sh
+rt --config config.yaml summary --db-glob '*.db' \
+  --group 'active=in_progress' --group 'attention=*/blocked,*/needs_decision' --json
+```
+
 To make several writes that succeed or fail together, pass them to `rt batch` on stdin, one JSON array of arguments per step. `$N` stands for the ID created by step `N`, counted from 0:
 
 ```sh
