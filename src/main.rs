@@ -1,16 +1,26 @@
 use clap::{Parser, error::ErrorKind};
-use rustracker::{batch::BatchError, cli::Cli, entities::StaleVersion, run};
+use rustracker::{Conflict, batch::BatchError, cli::Cli, entities::StaleVersion, run};
 
 fn main() {
     let cli = Cli::try_parse().unwrap_or_else(|err| usage_error(err));
     let json = cli.json;
     if let Err(err) = run(cli) {
+        let mut cause = &err;
+        let batch = err.downcast_ref::<BatchError>();
+        if let Some(batch) = batch {
+            cause = &batch.source;
+        }
+        let conflict = cause.downcast_ref::<Conflict>();
         if json {
             let mut value = serde_json::json!({ "error": format!("{err:#}") });
-            let mut cause = &err;
-            if let Some(batch) = err.downcast_ref::<BatchError>() {
+            if let Some(batch) = batch {
                 value["step"] = batch.step.into();
-                cause = &batch.source;
+            }
+            if let Some(conflict) = conflict {
+                value["code"] = "conflict".into();
+                for (key, detail) in conflict.details.as_object().into_iter().flatten() {
+                    value[key] = detail.clone();
+                }
             }
             if let Some(stale) = cause.downcast_ref::<StaleVersion>() {
                 value["expected_version"] = stale.expected.into();
@@ -20,7 +30,7 @@ fn main() {
         } else {
             eprintln!("error: {err:#}");
         }
-        std::process::exit(1);
+        std::process::exit(if conflict.is_some() { 3 } else { 1 });
     }
 }
 
